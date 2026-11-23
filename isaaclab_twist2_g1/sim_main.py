@@ -26,6 +26,7 @@ from task_runtime_profiles import (
     apply_task_runtime_profile,
     read_replay_recording_timestamp_us,
     resolve_recording_aware_profile,
+    resolve_recording_aware_asset_layout,
 )
 
 REPO_ROOT = Path(project_root).parent
@@ -327,6 +328,20 @@ if _resolved_profile != _requested_profile:
     args_cli.task_runtime_profile = _resolved_profile
 
 apply_task_runtime_profile(args_cli)
+
+# Scene-layout selection for tasks whose assets were refreshed mid-dataset.
+# Must run before `import tasks`: the scene config classes are built at module
+# import time and read these environment variables.
+_resolved_asset_layout = resolve_recording_aware_asset_layout(
+    getattr(args_cli, "task", ""), getattr(args_cli, "replay_file", "")
+)
+if _resolved_asset_layout:
+    for _layout_key, _layout_value in _resolved_asset_layout.items():
+        os.environ[_layout_key] = _layout_value
+    print(
+        "[task_runtime_profile] recording-aware asset layout: "
+        + ", ".join(_k + "=" + _v for _k, _v in _resolved_asset_layout.items())
+    )
 
 
 if args_cli.enable_dex3_dds and args_cli.enable_dex1_dds and args_cli.enable_inspire_dds:
