@@ -47,6 +47,21 @@ VISION_NAVI_INFERENCE_VALIDATION_SINCE_US = int(
     _dt.datetime(2026, 4, 27, tzinfo=_dt.timezone.utc).timestamp() * 1_000_000
 )
 
+DOUBLE_DESK_TASK = "Isaac-Move-PickPlace-DoubleDesk-G129-Dex3-Wholebody"
+DOUBLE_DESK_ASSET_LAYOUT_ENV = "DOUBLEDESK_ASSET_LAYOUT"
+DOUBLE_DESK_ASSET_LAYOUT_CURRENT = "current"
+DOUBLE_DESK_ASSET_LAYOUT_LEGACY = "legacy_20260508"
+
+# The double-desk scene was refreshed on 2026-05-08: the apriltag props (one of
+# them a collidable panel) were removed, and the basket spawn gained an explicit
+# scale because the crate USD is authored 100x oversized. Episodes recorded
+# before that date were produced with the legacy layout, and replaying them with
+# the current one silently changes the contact geometry they were recorded with.
+# Both must match, so the layout follows the recording timestamp.
+DOUBLE_DESK_CURRENT_LAYOUT_SINCE_US = int(
+    _dt.datetime(2026, 5, 8, tzinfo=_dt.timezone.utc).timestamp() * 1_000_000
+)
+
 OPEN_DOOR_TASK_PROFILES: dict[str, dict[str, str]] = {
     TASK_RUNTIME_PROFILE_INFERENCE: {
         "OPEN_DOOR_LATCH_DISABLE": "0",
@@ -256,6 +271,14 @@ def resolve_vision_navi_room_usd_path(
     return str(Path(project_root) / VISION_NAVI_ROOM_ASSET_RELATIVE_PATHS[resolved_variant])
 
 
+def _timestamp_from_filename(replay_file):
+    # Older TWIST2 episodes carry the capture time only in the filename.
+    tail = str(replay_file).rsplit("_", 1)[-1].split(".")[0]
+    if tail.isdigit() and len(tail) >= 15:
+        return int(tail)
+    return None
+
+
 def read_replay_recording_timestamp_us(replay_file):
     """Read save_timestamp_us from a replay npz without loading the arrays."""
     if not replay_file:
@@ -263,7 +286,7 @@ def read_replay_recording_timestamp_us(replay_file):
     try:
         with _zipfile.ZipFile(str(replay_file)) as zf:
             if "save_timestamp_us.npy" not in zf.namelist():
-                return None
+                return _timestamp_from_filename(replay_file)
             with zf.open("save_timestamp_us.npy") as fh:
                 value = _np.load(fh, allow_pickle=True)
         flat = _np.asarray(value).reshape(-1)
@@ -294,3 +317,21 @@ def resolve_recording_aware_profile(task_name, replay_file, requested_profile):
     if task == VISION_NAVI_TASK and timestamp_us >= VISION_NAVI_INFERENCE_VALIDATION_SINCE_US:
         return TASK_RUNTIME_PROFILE_INFERENCE
     return normalized
+
+
+def resolve_recording_aware_asset_layout(
+    task_name: str, replay_file: str | Path | None
+) -> dict[str, str]:
+    """Return env overrides for tasks whose *scene layout* depends on record time.
+
+    Only double_desk currently needs this. Returns an empty mapping when the task
+    is unrelated, the layout is already current, or the recording timestamp is
+    unavailable (in which case the shipped default layout is kept).
+    """
+    task = str(task_name or "").strip()
+    if task != DOUBLE_DESK_TASK:
+        return {}
+    timestamp_us = read_replay_recording_timestamp_us(replay_file)
+    if timestamp_us is None or timestamp_us >= DOUBLE_DESK_CURRENT_LAYOUT_SINCE_US:
+        return {}
+    return {DOUBLE_DESK_ASSET_LAYOUT_ENV: DOUBLE_DESK_ASSET_LAYOUT_LEGACY}
