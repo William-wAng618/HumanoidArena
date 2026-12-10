@@ -15,7 +15,15 @@ SONIC_POLICY_ROOT="${SONIC_POLICY_ROOT:-${GROOT_ROOT}/gear_sonic_deploy/policy/r
 SONIC_LOW_LATENCY_POLICY_ROOT="${SONIC_LOW_LATENCY_POLICY_ROOT:-${GROOT_ROOT}/gear_sonic_deploy/policy/low_latency}"
 
 CONDA_BASE="${CONDA_BASE:-}"
-ISAACLAB_CONDA_ENV_NAME="${ISAACLAB_CONDA_ENV_NAME:-unitree_sim_env}"
+# IsaacLab v2.3.0 baseline. Both conda envs ship the same Isaac Sim build
+# (5.0.0-rc.45); what differs is the IsaacLab version, and that is what decides whether
+# a replay reproduces its recording. On the older env (IsaacLab release/2.2.0) a
+# mimic_lite replay diverges from the recorded motion within one episode (mae 0.32 rad)
+# and the robot falls over; on v2.3.0 the same episode reproduces exactly.
+#
+# The env name is historical: "isaaclab5_0" refers to the kit config IsaacLab 2.3.0
+# ships (it declares app version 5.1.0), not to a 5.1 Isaac Sim install.
+ISAACLAB_CONDA_ENV_NAME="${ISAACLAB_CONDA_ENV_NAME:-unitree_sim_env_isaaclab5_0}"
 LEROBOT_CONDA_ENV_NAME="${LEROBOT_CONDA_ENV_NAME:-lerobot}"
 
 conda_base_has_required_envs() {
