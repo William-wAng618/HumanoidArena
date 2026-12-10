@@ -109,6 +109,13 @@ class SimulationRunner:
         """Build the environment and every long-lived collaborator."""
         self._log_banner()
 
+        # Must run before create_env: friction is written while the Articulation is
+        # constructed, so a shim installed afterwards never takes effect.
+        if self.args.gmt_backend == "mimic_lite" or self.args.action_source == "mimic_lite_wholebody":
+            from compat import patch_articulation_friction_writeback
+
+            patch_articulation_friction_writeback()
+
         self.env_cfg = build_env_cfg(self.args)
         self.env = create_env(self.args, self.env_cfg)
         initialize_task_scene(self.env, self.env_cfg, self.args)
