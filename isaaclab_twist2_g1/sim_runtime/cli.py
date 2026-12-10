@@ -11,9 +11,6 @@ from typing import Callable
 
 from task_runtime_profiles import (
     apply_task_runtime_profile,
-    read_replay_recording_timestamp_us,
-    resolve_recording_aware_asset_layout,
-    resolve_recording_aware_profile,
 )
 
 logger = logging.getLogger(__name__)
@@ -425,17 +422,8 @@ def parse_and_prepare_args(
         logger.info("Extra cameras requested; forcing enable_cameras=True")
         args.enable_cameras = True
 
-    # Task runtime profile (recording-aware).
-    requested_profile = args.task_runtime_profile
-    resolved_profile = resolve_recording_aware_profile(args.task, args.replay_file, requested_profile)
-    if resolved_profile != requested_profile:
-        logger.info(
-            "task_runtime_profile auto-selected: %s -> %s (recording_timestamp_us=%s)",
-            requested_profile,
-            resolved_profile,
-            read_replay_recording_timestamp_us(args.replay_file),
-        )
-        args.task_runtime_profile = resolved_profile
+    # Task runtime profile. Explicit value, or the profile module's own context
+    # based auto selection; no longer derived from the recording timestamp.
     apply_task_runtime_profile(args)
 
     _normalize_control_routing(args)
@@ -467,11 +455,6 @@ def apply_pre_import_environment(args: argparse.Namespace) -> None:
     The scene config classes read these at module import time, so this must run
     before `import tasks` and before any task module is touched.
     """
-    layout = resolve_recording_aware_asset_layout(args.task, args.replay_file)
-    if layout:
-        for key, value in layout.items():
-            os.environ[key] = value
-        logger.info("Recording-aware asset layout applied: %s", ", ".join(f"{k}={v}" for k, v in layout.items()))
 
     # Bind the MimicLite-aligned PD actuator config before task modules are imported.
     # Training-side PD from mimic-lite/assets/g1.py:

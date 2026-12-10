@@ -6,33 +6,6 @@ from isaaclab.utils import configclass
 import os
 from tasks.common_config import CameraBaseCfg
 project_root = os.environ.get("PROJECT_ROOT")
-
-# Asset layout for the double-desk scene. Two configurations exist:
-#   current           -> apriltag props removed from the scene, basket spawned at
-#                        scale 0.01 (the crate USD is authored 100x oversized)
-#   legacy_20260508   -> pre-2026-05-08 layout: apriltag panel present, basket left
-#                        at its authored scale
-# Episodes recorded before the 2026-05-08 asset refresh can only be replayed with
-# the legacy layout; newer episodes need the current one.
-DOUBLEDESK_ASSET_LAYOUT = os.environ.get("DOUBLEDESK_ASSET_LAYOUT", "current").strip().lower()
-DOUBLEDESK_ASSET_LAYOUT_LEGACY = "legacy_20260508"
-DOUBLEDESK_IS_LEGACY_LAYOUT = DOUBLEDESK_ASSET_LAYOUT == DOUBLEDESK_ASSET_LAYOUT_LEGACY
-DOUBLEDESK_SCENE_USD = (
-    "small_doubledesk_legacy_20260508.usd" if DOUBLEDESK_IS_LEGACY_LAYOUT else "small_doubledesk.usd"
-)
-DOUBLEDESK_LEGACY_SCENE_PATH = os.path.join(
-    project_root or "",
-    "assets/objects/small_warehouse/small_warehouse_doubledesk/small_doubledesk_legacy_20260508.usd",
-)
-DOUBLEDESK_LEGACY_SCENE_AVAILABLE = os.path.isfile(DOUBLEDESK_LEGACY_SCENE_PATH)
-if DOUBLEDESK_IS_LEGACY_LAYOUT and not DOUBLEDESK_LEGACY_SCENE_AVAILABLE:
-    print(
-        "[doubledesk_asset_layout] legacy scene missing, falling back to the current layout: "
-        + DOUBLEDESK_LEGACY_SCENE_PATH
-    )
-    DOUBLEDESK_IS_LEGACY_LAYOUT = False
-DOUBLEDESK_BASKET_SCALE = None if DOUBLEDESK_IS_LEGACY_LAYOUT else (0.01, 0.01, 0.01)
-
 PACKING_TABLE_L_POS = [-0.1, -3.2, -0.2]
 PACKING_TABLE_R_POS = [-4.0, -3.2, -0.2]
 OBJECT_L_POS_OFFSET = [-0.3, 0.0, 1.04]
@@ -60,7 +33,7 @@ class DoubleTableSceneCfg(InteractiveSceneCfg): # inherit from the interactive s
             rot=[1.0, 0.0, 0.0, 0.0]
         ),
         spawn=UsdFileCfg(
-            usd_path=f"{project_root}/assets/objects/small_warehouse/small_warehouse_doubledesk/{DOUBLEDESK_SCENE_USD}",
+            usd_path=f"{project_root}/assets/objects/small_warehouse/small_warehouse_doubledesk/small_doubledesk.usd",
             # usd_path=f"{project_root}/assets/objects/small_warehouse/small_cart.usd",
             # small_doubledesk.usd is authored 100x smaller than the warehouse scenes
             # already used elsewhere in this repo (it lacks the top-level /Lab scale=100).
@@ -100,7 +73,7 @@ class DoubleTableSceneCfg(InteractiveSceneCfg): # inherit from the interactive s
         ),
         spawn=UsdFileCfg(
             usd_path=f"{project_root}/assets/objects/small_warehouse/SM_Crate_A14_Gray_01/SM_Crate_A14_Gray_01_physics.usd",
-            scale=DOUBLEDESK_BASKET_SCALE,
+            scale=(0.01, 0.01, 0.01),
             activate_contact_sensors=False,
         ),
     )
