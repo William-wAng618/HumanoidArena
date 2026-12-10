@@ -7,14 +7,14 @@ HUMANOIDARENA_ROOT_DEFAULT="$(cd "${ISAACLAB_ROOT_DEFAULT}/.." && pwd)"
 
 HUMANOIDARENA_ROOT="${HUMANOIDARENA_ROOT:-${HUMANOIDARENA_ROOT_DEFAULT}}"
 CONDA_BASE="${CONDA_BASE:-}"
-ISAACLAB_CONDA_ENV_NAME="${ISAACLAB_CONDA_ENV_NAME:-unitree_sim_env_isaaclab5_0}"
+ISAACLAB_CONDA_ENV_NAME="${ISAACLAB_CONDA_ENV_NAME:-unitree_sim_env}"
 LEROBOT_CONDA_ENV_NAME="${LEROBOT_CONDA_ENV_NAME:-lerobot}"
 ISAACLAB_PYTHON_VERSION="${ISAACLAB_PYTHON_VERSION:-3.11}"
 LEROBOT_PYTHON_VERSION="${LEROBOT_PYTHON_VERSION:-3.12}"
 PYTORCH_INDEX_URL="${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
 ISAACSIM_VERSION="${ISAACSIM_VERSION:-5.0.0}"
 ISAACLAB_GIT_URL="${ISAACLAB_GIT_URL:-https://github.com/isaac-sim/IsaacLab.git}"
-ISAACLAB_GIT_REF="${ISAACLAB_GIT_REF:-release/2.3.0}"
+ISAACLAB_GIT_REF="${ISAACLAB_GIT_REF:-release/2.2.0}"
 UNITREE_SDK_GIT_URL="${UNITREE_SDK_GIT_URL:-https://github.com/unitreerobotics/unitree_sdk2_python}"
 GMR_GIT_URL="${GMR_GIT_URL:-https://github.com/YanjieZe/GMR.git}"
 EXTERNAL_ROOT="${EXTERNAL_ROOT:-${HUMANOIDARENA_ROOT}/external}"
@@ -39,7 +39,7 @@ Options:
   --external-root PATH         Where IsaacLab and unitree_sdk2_python are cloned.
   --gmr-dir PATH               Where GMR is cloned. Default: $HUMANOIDARENA_ROOT/GMR.
   --sonic-policy-root PATH     Where GEAR-SONIC release files are downloaded.
-  --isaac-env NAME             Isaac Sim/Isaac Lab conda env name. Default: unitree_sim_env_isaaclab5_0.
+  --isaac-env NAME             Isaac Sim/Isaac Lab conda env name. Default: unitree_sim_env.
   --lerobot-env NAME           LeRobot conda env name. Default: lerobot.
   --lerobot-extra NAME         LeRobot extra installed as -e ".[NAME]". Default: pi.
   --install-system-packages    Also run apt-get install for cmake/build-essential/git/git-lfs/cyclonedds-dev.
@@ -48,7 +48,7 @@ Options:
 Useful environment overrides:
   PYTORCH_INDEX_URL            Default: https://download.pytorch.org/whl/cu128
   ISAACSIM_VERSION             Default: 5.0.0
-  ISAACLAB_GIT_REF             Default: release/2.3.0
+  ISAACLAB_GIT_REF             Default: release/2.2.0
   GMR_GIT_URL                  Default: https://github.com/YanjieZe/GMR.git
   SONIC_POLICY_REPO            Default: nvidia/GEAR-SONIC
   SONIC_POLICY_ROOT            Default: $HUMANOIDARENA_ROOT/GR00T-WholeBodyControl/gear_sonic_deploy/policy/release
