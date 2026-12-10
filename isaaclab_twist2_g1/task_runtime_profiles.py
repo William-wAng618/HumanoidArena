@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import datetime as _dt
 import os
-import zipfile as _zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
-
-import numpy as _np
 
 
 TASK_RUNTIME_PROFILE_AUTO = "auto"
@@ -24,43 +20,10 @@ OPEN_DOOR_DOOR_ASSET_VARIANT_ENV = "OPEN_DOOR_DOOR_ASSET_VARIANT"
 OPEN_DOOR_DOOR_ASSET_VARIANT_INFERENCE_VALI = "inference_vali"
 OPEN_DOOR_DOOR_ASSET_VARIANT_RECORDED_COMPAT = "recorded_compat"
 
-# The door asset variant changed on 2026-05-13 (model_door001_vali_gate_welded.usd):
-# episodes recorded after this instant were produced with the *inference* variant
-# (kinematic door frame + working latch). Replaying such an episode with
-# recorded_compat silently swaps the door frame from "gives way" to "nailed down",
-# which only diverges once the robot touches the door.
-OPEN_DOOR_INFERENCE_VALI_SINCE_US = int(
-    _dt.datetime(2026, 5, 13, tzinfo=_dt.timezone.utc).timestamp() * 1_000_000
-)
-
 VISION_NAVI_TASK = "Isaac-Move-SmallWarehouse-VisionNavigation-G129-Dex3-Wholebody"
 VISION_NAVI_ROOM_ASSET_VARIANT_ENV = "VISION_NAVI_ROOM_ASSET_VARIANT"
 VISION_NAVI_ROOM_ASSET_VARIANT_VALIDATION = "validation"
 VISION_NAVI_ROOM_ASSET_VARIANT_RECORDED_COMPAT = "recorded_compat"
-
-# The vision-navigation room has two variants: the original digital twin
-# (recorded_compat) and an optimized validation room introduced on 2026-04-27.
-# Episodes collected after that date were produced with the validation room, so
-# replaying them against the digital twin silently changes floor/wall collision
-# geometry and only diverges once the robot brushes those surfaces.
-VISION_NAVI_INFERENCE_VALIDATION_SINCE_US = int(
-    _dt.datetime(2026, 4, 27, tzinfo=_dt.timezone.utc).timestamp() * 1_000_000
-)
-
-DOUBLE_DESK_TASK = "Isaac-Move-PickPlace-DoubleDesk-G129-Dex3-Wholebody"
-DOUBLE_DESK_ASSET_LAYOUT_ENV = "DOUBLEDESK_ASSET_LAYOUT"
-DOUBLE_DESK_ASSET_LAYOUT_CURRENT = "current"
-DOUBLE_DESK_ASSET_LAYOUT_LEGACY = "legacy_20260508"
-
-# The double-desk scene was refreshed on 2026-05-08: the apriltag props (one of
-# them a collidable panel) were removed, and the basket spawn gained an explicit
-# scale because the crate USD is authored 100x oversized. Episodes recorded
-# before that date were produced with the legacy layout, and replaying them with
-# the current one silently changes the contact geometry they were recorded with.
-# Both must match, so the layout follows the recording timestamp.
-DOUBLE_DESK_CURRENT_LAYOUT_SINCE_US = int(
-    _dt.datetime(2026, 5, 8, tzinfo=_dt.timezone.utc).timestamp() * 1_000_000
-)
 
 OPEN_DOOR_TASK_PROFILES: dict[str, dict[str, str]] = {
     TASK_RUNTIME_PROFILE_INFERENCE: {
@@ -269,69 +232,3 @@ def resolve_vision_navi_room_usd_path(
 ) -> str:
     resolved_variant = resolve_vision_navi_room_asset_variant(variant)
     return str(Path(project_root) / VISION_NAVI_ROOM_ASSET_RELATIVE_PATHS[resolved_variant])
-
-
-def _timestamp_from_filename(replay_file):
-    # Older TWIST2 episodes carry the capture time only in the filename.
-    tail = str(replay_file).rsplit("_", 1)[-1].split(".")[0]
-    if tail.isdigit() and len(tail) >= 15:
-        return int(tail)
-    return None
-
-
-def read_replay_recording_timestamp_us(replay_file):
-    """Read save_timestamp_us from a replay npz without loading the arrays."""
-    if not replay_file:
-        return None
-    try:
-        with _zipfile.ZipFile(str(replay_file)) as zf:
-            if "save_timestamp_us.npy" not in zf.namelist():
-                return _timestamp_from_filename(replay_file)
-            with zf.open("save_timestamp_us.npy") as fh:
-                value = _np.load(fh, allow_pickle=True)
-        flat = _np.asarray(value).reshape(-1)
-        if flat.size == 0:
-            return None
-        return int(flat[0])
-    except Exception:
-        return None
-
-
-def resolve_recording_aware_profile(task_name, replay_file, requested_profile):
-    """Pick a runtime profile from the recording timestamp when the request is auto.
-
-    open_door and vision_navi ship two asset variants whose switch-over time is known,
-    so their replay profile is derived from the recording timestamp. Every other task
-    falls through to the existing auto (context based) behaviour."""
-    normalized = str(requested_profile or TASK_RUNTIME_PROFILE_AUTO).strip().lower()
-    if normalized != TASK_RUNTIME_PROFILE_AUTO:
-        return normalized
-    task = str(task_name or "").strip()
-    if task not in (OPEN_DOOR_TASK, VISION_NAVI_TASK):
-        return normalized
-    timestamp_us = read_replay_recording_timestamp_us(replay_file)
-    if timestamp_us is None:
-        return normalized
-    if task == OPEN_DOOR_TASK and timestamp_us >= OPEN_DOOR_INFERENCE_VALI_SINCE_US:
-        return TASK_RUNTIME_PROFILE_INFERENCE
-    if task == VISION_NAVI_TASK and timestamp_us >= VISION_NAVI_INFERENCE_VALIDATION_SINCE_US:
-        return TASK_RUNTIME_PROFILE_INFERENCE
-    return normalized
-
-
-def resolve_recording_aware_asset_layout(
-    task_name: str, replay_file: str | Path | None
-) -> dict[str, str]:
-    """Return env overrides for tasks whose *scene layout* depends on record time.
-
-    Only double_desk currently needs this. Returns an empty mapping when the task
-    is unrelated, the layout is already current, or the recording timestamp is
-    unavailable (in which case the shipped default layout is kept).
-    """
-    task = str(task_name or "").strip()
-    if task != DOUBLE_DESK_TASK:
-        return {}
-    timestamp_us = read_replay_recording_timestamp_us(replay_file)
-    if timestamp_us is None or timestamp_us >= DOUBLE_DESK_CURRENT_LAYOUT_SINCE_US:
-        return {}
-    return {DOUBLE_DESK_ASSET_LAYOUT_ENV: DOUBLE_DESK_ASSET_LAYOUT_LEGACY}

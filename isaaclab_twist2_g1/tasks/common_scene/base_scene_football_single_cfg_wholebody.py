@@ -41,6 +41,15 @@ GOAL_OFFSET_Y = GOAL_DISTANCE
 # point and re-enables gravity.
 BASKETBALL_LOCAL_OFFSET = (2.463015057933452, -2.503791749264172, 0.2791186808994101)
 SEMANTIC_BASKETBALL_HIDDEN_POS = (0.0, 0.0, -200.0)
+# The asset package pinned by this repository predates the purpose-built physics
+# basketball (basketball_physics.usda); it ships an open asset instead. The ball is
+# parked off-stage with gravity disabled, so the scene can simply omit it.
+SEMANTIC_BASKETBALL_USD_PATH = os.path.join(
+    project_root or "",
+    "assets/objects/small_warehouse/football_scene/interaction_obj/basketball",
+    "basketball_physics.usda",
+)
+SEMANTIC_BASKETBALL_AVAILABLE = os.path.isfile(SEMANTIC_BASKETBALL_USD_PATH)
 SEMANTIC_BASKETBALL_MASS = 1.0
 GOAL_NET_1_ORIGIN = (ROBOT_INIT_X + GOAL_OFFSET_X, ROBOT_INIT_Y + GOAL_OFFSET_Y)
 GOAL_NET_2_ORIGIN = (ROBOT_INIT_X - GOAL_OFFSET_X, ROBOT_INIT_Y - GOAL_OFFSET_Y)
@@ -146,14 +155,17 @@ class TableFootballSceneCfgWH(InteractiveSceneCfg):
     # gravity and interacts like any other rigid object. The embedded child is
     # deactivated by tools/semantic_basketball.ensure_semantic_basketballs()
     # so the semantic scene shows exactly one ball.
-    semantic_basketball = RigidObjectCfg(
-        prim_path="/World/envs/env_.*/SemanticBasketball",
-        init_state=RigidObjectCfg.InitialStateCfg(
-            pos=list(SEMANTIC_BASKETBALL_HIDDEN_POS),
-            rot=[1.0, 0.0, 0.0, 0.0],
-        ),
+    # The release pinned by this repository predates the purpose-built physics
+    # basketball, so the semantic ball is only added when that USD is present.
+    if SEMANTIC_BASKETBALL_AVAILABLE:
+        semantic_basketball = RigidObjectCfg(
+            prim_path="/World/envs/env_.*/SemanticBasketball",
+            init_state=RigidObjectCfg.InitialStateCfg(
+                pos=list(SEMANTIC_BASKETBALL_HIDDEN_POS),
+                rot=[1.0, 0.0, 0.0, 0.0],
+            ),
         spawn=UsdFileCfg(
-            usd_path=f"{project_root}/assets/objects/small_warehouse/football_scene/interaction_obj/basketball/basketball_physics.usda",
+            usd_path=SEMANTIC_BASKETBALL_USD_PATH,
             scale=(1.0, 1.0, 1.0),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
                 rigid_body_enabled=True,
