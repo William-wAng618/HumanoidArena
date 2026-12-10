@@ -2816,14 +2816,11 @@ class SonicActionProvider(ActionProvider):
             print("[SonicActionProvider] Finalizing replay rerecord before exit")
             self.recording_manager.save_recording()
         if self._exit_when_replay_complete:
-            sim = getattr(self.env, "sim", None)
-            stop_fn = getattr(sim, "stop", None)
-            if callable(stop_fn):
-                try:
-                    stop_fn()
-                    print("[SonicActionProvider] Requested env.sim.stop() after replay completion")
-                except Exception as exc:
-                    print(f"[SonicActionProvider] env.sim.stop() after replay completion failed: {exc}")
+            # Do not call env.sim.stop() here. Stopping the timeline fires Isaac Labs
+            # stop handler, which spins in `while not is_playing(): self.render()` and
+            # never returns in headless mode. The main loop polls
+            # should_exit_after_replay_complete(), so flagging completion is enough.
+            print(f"[{self.name}] Replay complete; main loop will exit on the next check")
 
     def should_exit_after_replay_complete(self) -> bool:
         if not self._exit_when_replay_complete:

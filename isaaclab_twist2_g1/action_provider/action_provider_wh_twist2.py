@@ -197,14 +197,293 @@ def _store_optional_camera_stream(
     return True
 
 
-class RecordingManager:
-    """Manages recording data collection and asynchronous saving to disk.
+from action_provider.recording_common import AsyncEpisodeRecorder
 
-    This class handles:
-    - Recording state management (start/save/cancel)
-    - Data buffering during recording
-    - Asynchronous saving to disk using a background thread
-    - File naming with timestamps
+
+def organize_twist2_episode_data(
+    data_buffer: list,
+    timestamp_us: int,
+    save_dir: str,
+    task_name: str,
+) -> dict:
+
+    """Organize list of frame data into arrays for npz format.
+
+    Args:
+        data_buffer: List of recording data dictionaries (one per frame)
+
+    Returns:
+        Dictionary with organized arrays suitable for np.savez
+    """
+    num_frames = len(data_buffer)
+    print(f"[RecordingManager] Organizing {num_frames} frames...")
+
+    # Validate first frame structure
+    if num_frames == 0:
+        raise ValueError("Data buffer is empty")
+
+    first_frame = data_buffer[0]
+    last_frame = data_buffer[-1]
+    print(f"[RecordingManager] First frame keys: {first_frame.keys()}")
+    print(f"[RecordingManager] Task: {first_frame.get('task', 'N/A')}")
+
+    # Initialize storage
+    organized = {
+        'schema_version': np.array("twist2_episode_v2"),
+        'task': data_buffer[0]['task'],  # Task name (scalar)
+        'num_frames': num_frames,
+
+        # Human data
+        'human_hand_left': np.zeros((num_frames, 7), dtype=np.float32),
+        'human_hand_right': np.zeros((num_frames, 7), dtype=np.float32),
+        'human_neck': np.zeros((num_frames, 2), dtype=np.float32),
+        'pico_left_grip_binary': np.zeros(num_frames, dtype=np.bool_),
+        'pico_right_grip_binary': np.zeros(num_frames, dtype=np.bool_),
+        'pico_left_close_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
+        'pico_right_close_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
+        'pico_left_open_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
+        'pico_right_open_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
+
+        # Robot data
+        'robot_qpos_before_decimation': np.zeros((num_frames, 29), dtype=np.float32),
+        'robot_qvel_before_decimation': np.zeros((num_frames, 29), dtype=np.float32),
+        'robot_root_position': np.zeros((num_frames, 3), dtype=np.float32),
+        'robot_root_orientation': np.zeros((num_frames, 4), dtype=np.float32),
+        # Root velocities - both local and world frame
+        'robot_root_lin_vel_local': np.zeros((num_frames, 3), dtype=np.float32),
+        'robot_root_ang_vel_local': np.zeros((num_frames, 3), dtype=np.float32),
+        'robot_root_lin_vel_world': np.zeros((num_frames, 3), dtype=np.float32),
+        'robot_root_ang_vel_world': np.zeros((num_frames, 3), dtype=np.float32),
+        'robot_twist2_inference_qpos': np.zeros((num_frames, 29), dtype=np.float32),
+        'robot_action_mimic': np.zeros((num_frames, 35), dtype=np.float32),
+        'robot_obs_buf': np.zeros((num_frames, 1432), dtype=np.float32),  # 127*11+35 = 1432
+        'vla_state': np.zeros((num_frames, VLA_ROBOT_CURRENT_LOCAL_V3_STATE_DIM), dtype=np.float32),
+        'vla_state_root_rot6d': np.zeros((num_frames, 6), dtype=np.float32),
+        'vla_state_dof_pos_29': np.zeros((num_frames, 29), dtype=np.float32),
+        'vla_state_dof_vel_29': np.zeros((num_frames, 29), dtype=np.float32),
+        'vla_action': np.zeros((num_frames, VLA_ROBOT_CURRENT_LOCAL_V3_ACTION_DIM), dtype=np.float32),
+        'vla_action_root_xy_delta': np.zeros((num_frames, 2), dtype=np.float32),
+        'vla_action_root_z': np.zeros((num_frames, 1), dtype=np.float32),
+        'vla_action_root_rot6d': np.zeros((num_frames, 6), dtype=np.float32),
+        'vla_action_joint_pos_29': np.zeros((num_frames, 29), dtype=np.float32),
+        'vla_action_hand_binary': np.zeros((num_frames, 2), dtype=np.float32),
+        'vla_action_hand_binary_2': np.zeros((num_frames, 2), dtype=np.float32),
+
+        # System data
+        'system_control_frequency': np.zeros(num_frames, dtype=np.float32),
+        'system_decimation': np.zeros(num_frames, dtype=np.int32),
+        'system_physics_dt': np.zeros(num_frames, dtype=np.float32),
+        'system_timestamp': np.zeros(num_frames, dtype=np.float64),
+    }
+    episode_init_meta = first_frame.get("episode_init_meta", {})
+    if isinstance(episode_init_meta, dict):
+        seed_value = episode_init_meta.get("object_seed")
+        if seed_value is not None:
+            organized["episode_object_seed"] = np.array(int(seed_value), dtype=np.int64)
+        seed_source = episode_init_meta.get("object_seed_source")
+        if seed_source:
+            organized["episode_object_seed_source"] = np.array(str(seed_source))
+    rerecord_final_reward = last_frame.get("rerecord_final_reward")
+    if rerecord_final_reward is not None:
+        organized["rerecord_final_reward"] = np.array(float(rerecord_final_reward), dtype=np.float32)
+    rerecord_max_reward = last_frame.get("rerecord_max_reward")
+    if rerecord_max_reward is not None:
+        organized["rerecord_max_reward"] = np.array(float(rerecord_max_reward), dtype=np.float32)
+    rerecord_any_success = last_frame.get("rerecord_any_success")
+    if rerecord_any_success is not None:
+        organized["rerecord_any_success"] = np.array(bool(rerecord_any_success), dtype=np.bool_)
+
+    first_robot = first_frame.get('robot', {})
+    first_torque = first_robot.get('applied_torque_before_decimation')
+    if first_torque is not None:
+        organized['robot_applied_torque_before_decimation'] = np.zeros(
+            (num_frames, len(first_torque)), dtype=np.float32
+        )
+    first_contact_forces = first_robot.get('body_net_contact_forces')
+    if first_contact_forces is not None:
+        organized['robot_body_net_contact_forces'] = np.zeros(
+            (num_frames,) + np.asarray(first_contact_forces).shape, dtype=np.float32
+        )
+
+    # Store observation semantics (same for all frames, store once)
+    organized['observation_semantics'] = json.dumps(data_buffer[0]['robot']['observation']['semantics'])
+
+    # Lists for variable-size data
+    human_smplx_list = []
+    human_info_list = []
+    vision_indices = list(range(num_frames))
+    front_rgb_list = []
+    front_depth_list = []
+    front_frame_indices = []
+    left_wrist_rgb_list = []
+    left_wrist_depth_list = []
+    left_wrist_frame_indices = []
+    right_wrist_rgb_list = []
+    right_wrist_depth_list = []
+    right_wrist_frame_indices = []
+
+    # Fill arrays frame by frame
+    for i, frame_data in enumerate(data_buffer):
+        # Human data
+        organized['human_hand_left'][i] = frame_data['human']['hand_control']['left']
+        organized['human_hand_right'][i] = frame_data['human']['hand_control']['right']
+        organized['human_neck'][i] = frame_data['human']['hand_control']['neck']
+        controller_binary = frame_data['human'].get('controller_binary', {})
+        organized['pico_left_grip_binary'][i] = bool(controller_binary.get('left_grip_binary', False))
+        organized['pico_right_grip_binary'][i] = bool(controller_binary.get('right_grip_binary', False))
+        organized['pico_left_close_trigger_binary'][i] = bool(controller_binary.get('left_close_trigger_binary', False))
+        organized['pico_right_close_trigger_binary'][i] = bool(controller_binary.get('right_close_trigger_binary', False))
+        organized['pico_left_open_trigger_binary'][i] = bool(controller_binary.get('left_open_trigger_binary', False))
+        organized['pico_right_open_trigger_binary'][i] = bool(controller_binary.get('right_open_trigger_binary', False))
+
+        # Store SMPLX data (variable size, store as list)
+        human_smplx_list.append(frame_data['human']['smplx_data_before_gmr'])
+        human_info_list.append(frame_data['human']['human_info'])
+
+        # Robot data
+        organized['robot_qpos_before_decimation'][i] = frame_data['robot']['qpos_before_decimation']
+        organized['robot_qvel_before_decimation'][i] = frame_data['robot']['qvel_before_decimation']
+        organized['robot_root_position'][i] = frame_data['robot']['root_position']
+        organized['robot_root_orientation'][i] = frame_data['robot']['root_orientation']
+        # Root velocities - both local and world frame
+        organized['robot_root_lin_vel_local'][i] = frame_data['robot']['root_lin_vel_local']
+        organized['robot_root_ang_vel_local'][i] = frame_data['robot']['root_ang_vel_local']
+        organized['robot_root_lin_vel_world'][i] = frame_data['robot']['root_lin_vel_world']
+        organized['robot_root_ang_vel_world'][i] = frame_data['robot']['root_ang_vel_world']
+        organized['robot_twist2_inference_qpos'][i] = frame_data['robot']['twist2_inference_qpos']
+        organized['robot_action_mimic'][i] = frame_data['robot']['action_mimic']
+        organized['robot_obs_buf'][i] = frame_data['robot']['observation']['obs_buf']
+        organized['vla_state'][i] = frame_data['robot']['vla_state']
+        organized['vla_state_root_rot6d'][i] = frame_data['robot']['vla_state'][:6]
+        organized['vla_state_dof_pos_29'][i] = frame_data['robot']['vla_state'][6:35]
+        organized['vla_state_dof_vel_29'][i] = frame_data['robot']['vla_state'][35:64]
+        organized['vla_action'][i] = frame_data['robot']['vla_action']
+        organized['vla_action_root_xy_delta'][i] = frame_data['robot']['vla_action'][:2]
+        organized['vla_action_root_z'][i] = frame_data['robot']['vla_action'][2:3]
+        organized['vla_action_root_rot6d'][i] = frame_data['robot']['vla_action'][3:9]
+        organized['vla_action_joint_pos_29'][i] = frame_data['robot']['vla_action'][9:38]
+        organized['vla_action_hand_binary'][i] = frame_data['robot']['vla_action'][38:40]
+        organized['vla_action_hand_binary_2'][i] = frame_data['robot']['vla_action'][38:40]
+        if 'robot_applied_torque_before_decimation' in organized:
+            torque = frame_data['robot'].get('applied_torque_before_decimation')
+            if torque is not None:
+                organized['robot_applied_torque_before_decimation'][i] = torque
+        if 'robot_body_net_contact_forces' in organized:
+            contact_forces = frame_data['robot'].get('body_net_contact_forces')
+            if contact_forces is not None:
+                organized['robot_body_net_contact_forces'][i] = contact_forces
+
+        # Vision data (only store selected frames)
+        if i in vision_indices:
+            vision = frame_data['robot']['vision']
+
+            rgb = vision.get('rgb')
+            depth = vision.get('depth')
+            if rgb is not None:
+                front_rgb_list.append(rgb)
+                front_frame_indices.append(i)
+            if depth is not None:
+                front_depth_list.append(depth)
+
+            left_rgb = vision.get('left_wrist_rgb')
+            left_depth = vision.get('left_wrist_depth')
+            if left_rgb is not None:
+                left_wrist_rgb_list.append(left_rgb)
+                left_wrist_frame_indices.append(i)
+            if left_depth is not None:
+                left_wrist_depth_list.append(left_depth)
+
+            right_rgb = vision.get('right_wrist_rgb')
+            right_depth = vision.get('right_wrist_depth')
+            if right_rgb is not None:
+                right_wrist_rgb_list.append(right_rgb)
+                right_wrist_frame_indices.append(i)
+            if right_depth is not None:
+                right_wrist_depth_list.append(right_depth)
+
+        # System data
+        organized['system_control_frequency'][i] = frame_data['system']['control_frequency']
+        organized['system_decimation'][i] = frame_data['system']['decimation']
+        organized['system_physics_dt'][i] = frame_data['system']['physics_dt']
+        organized['system_timestamp'][i] = frame_data['system']['timestamp']
+
+    # Add variable-size data
+    organized['human_smplx_data'] = json.dumps(human_smplx_list)
+    organized['human_info_data'] = json.dumps(human_info_list)
+    add_env_object_frame_arrays(organized, data_buffer)
+    add_episode_init_env_object_fields(organized, first_frame.get("episode_init_env"))
+
+    # Add vision data
+    if front_rgb_list:
+        fps = float(np.clip(np.nanmedian(organized["system_control_frequency"]), 1.0, 240.0))
+        organized['vision_storage_format'] = np.array("video_v1")
+        _store_optional_camera_stream(
+            organized,
+            save_dir=save_dir,
+            task_name=task_name,
+            timestamp_us=timestamp_us,
+            fps=fps,
+            frames=front_rgb_list,
+            depth_frames=front_depth_list,
+            frame_indices=front_frame_indices,
+            rgb_key='vision_rgb',
+            depth_key='vision_depth',
+            indices_key='vision_frame_indices',
+            video_path_key='vision_rgb_video_path',
+            video_fps_key='vision_rgb_video_fps',
+            video_num_frames_key='vision_rgb_video_num_frames',
+            video_suffix='front_rgb',
+        )
+        if _store_optional_camera_stream(
+            organized,
+            save_dir=save_dir,
+            task_name=task_name,
+            timestamp_us=timestamp_us,
+            fps=fps,
+            frames=left_wrist_rgb_list,
+            depth_frames=left_wrist_depth_list,
+            frame_indices=left_wrist_frame_indices,
+            rgb_key='vision_left_wrist_rgb',
+            depth_key='vision_left_wrist_depth',
+            indices_key='vision_left_wrist_frame_indices',
+            video_path_key='vision_left_wrist_rgb_video_path',
+            video_fps_key='vision_left_wrist_rgb_video_fps',
+            video_num_frames_key='vision_left_wrist_rgb_video_num_frames',
+            video_suffix='left_wrist_rgb',
+        ):
+            organized['schema_version'] = np.array("twist2_episode_v3_multicam")
+        if _store_optional_camera_stream(
+            organized,
+            save_dir=save_dir,
+            task_name=task_name,
+            timestamp_us=timestamp_us,
+            fps=fps,
+            frames=right_wrist_rgb_list,
+            depth_frames=right_wrist_depth_list,
+            frame_indices=right_wrist_frame_indices,
+            rgb_key='vision_right_wrist_rgb',
+            depth_key='vision_right_wrist_depth',
+            indices_key='vision_right_wrist_frame_indices',
+            video_path_key='vision_right_wrist_rgb_video_path',
+            video_fps_key='vision_right_wrist_rgb_video_fps',
+            video_num_frames_key='vision_right_wrist_rgb_video_num_frames',
+            video_suffix='right_wrist_rgb',
+        ):
+            organized['schema_version'] = np.array("twist2_episode_v3_multicam")
+
+    return organized
+
+
+class RecordingManager(AsyncEpisodeRecorder):
+    """TWIST2 recording manager.
+
+    The async save pipeline (queue, worker threads, drain-on-shutdown) lives in
+    recording_common.AsyncEpisodeRecorder. Only the on-disk episode layout is
+    TWIST2-specific, so this class supplies that and nothing else.
+
+    This used to be a second copy of the whole pipeline. The copies drifted and this
+    one kept an old `if not self.save_queue.empty(): join()` guard, which let
+    shutdown() return while a save was still being written and truncate the episode.
     """
 
     def __init__(
@@ -214,543 +493,15 @@ class RecordingManager:
         max_frames: int = 10000,
         max_save_workers: int = 1,
         max_queue_size: int = 10,
-    ):
-        """Initialize the recording manager.
-
-        Args:
-            save_dir: Directory to save recording files
-            task_name: Name of the task (used in filename)
-            max_frames: Maximum number of frames to record (default: 10000, ~5min @ 30Hz)
-        """
-        self.save_dir = save_dir
-        self.task_name = task_name
-        self.max_frames = max_frames
-        self.max_save_workers = max(1, int(max_save_workers))
-
-        # Create save directory if it doesn't exist
-        os.makedirs(save_dir, exist_ok=True)
-
-        # Recording state
-        self.is_recording = False
-        self.recording_buffer = []
-        self.frame_count = 0
-
-        # Async save queue and thread
-        self.save_queue = queue.Queue(maxsize=max(1, int(max_queue_size)))  # Limit queue size to prevent memory overflow
-        self.save_threads = []
-        self.thread_running = False
-        self._state_lock = threading.Lock()
-        self._active_workers = 0
-
-        # Start the save worker thread
-        self._start_save_worker()
-
-        print(f"[RecordingManager] Initialized with save_dir={save_dir}, task={task_name}")
-
-    def _start_save_worker(self):
-        """Start the background save worker thread."""
-        self.thread_running = True
-        for worker_idx in range(self.max_save_workers):
-            save_thread = threading.Thread(
-                target=self._save_worker,
-                name=f"twist2-save-{worker_idx}",
-                daemon=False,
-            )
-            save_thread.start()
-            self.save_threads.append(save_thread)
-        print(f"[RecordingManager] Save worker threads started: {len(self.save_threads)}")
-
-    def _save_worker(self):
-        """Background worker thread that saves data to disk."""
-        while self.thread_running:
-            try:
-                # Wait for save task with timeout to allow checking thread_running
-                task = self.save_queue.get(timeout=1.0)
-
-                if task is None:  # Poison pill to stop thread
-                    break
-
-                # Unpack task
-                data_buffer, timestamp_us, callback = task
-
-                with self._state_lock:
-                    self._active_workers += 1
-                # Save to disk
-                success = self._save_to_disk(data_buffer, timestamp_us)
-
-                # Call callback to notify completion
-                if callback is not None:
-                    callback(success)
-
-                # Mark task as done
-                with self._state_lock:
-                    self._active_workers = max(0, self._active_workers - 1)
-                self.save_queue.task_done()
-
-            except queue.Empty:
-                continue
-            except Exception as e:
-                print(f"[RecordingManager] Error in save worker: {e}")
-                import traceback
-                traceback.print_exc()
-
-    def _save_to_disk(self, data_buffer: list, timestamp_us: int) -> bool:
-        """Save recording data to disk.
-
-        Args:
-            data_buffer: List of recording data dictionaries
-            timestamp_us: Timestamp in microseconds for filename
-
-        Returns:
-            bool: True if save was successful, False otherwise
-        """
-        try:
-            # Generate filename with timestamp
-            filename = f"{self.task_name}_{timestamp_us}.npz"
-            # Note: np.savez_compressed automatically adds .npz extension, so use base name for temp
-            temp_basename = f"{self.task_name}_{timestamp_us}_temp"
-            filepath = os.path.join(self.save_dir, filename)
-            temp_filepath = os.path.join(self.save_dir, temp_basename)  # Will become temp_basename.npz
-
-            print(f"[RecordingManager] 💾 Saving {len(data_buffer)} frames to {filename}...")
-
-            save_start = time.time()
-
-            # Organize data for npz format
-            # Convert list of dicts to dict of lists
-            print(f"[RecordingManager] Organizing data...")
-            organized_data = self._organize_data_for_save(data_buffer, timestamp_us)
-
-            # Save to temporary file first
-            # np.savez_compressed will automatically add .npz extension
-            print(f"[RecordingManager] Writing to temporary file: {temp_basename}.npz")
-            try:
-                np.savez_compressed(temp_filepath, **organized_data)
-                print(f"[RecordingManager] Temporary file written successfully")
-            except Exception as e:
-                print(f"[RecordingManager] ❌ Failed to write npz file: {e}")
-                import traceback
-                traceback.print_exc()
-                raise
-
-            # The actual temp file will have .npz extension
-            actual_temp_filepath = temp_filepath + ".npz"
-
-            # Check if temp file exists
-            if not os.path.exists(actual_temp_filepath):
-                raise FileNotFoundError(f"Temporary file was not created: {actual_temp_filepath}")
-
-            # Rename to final filename (atomic operation)
-            print(f"[RecordingManager] Renaming to final file: {filename}")
-            os.rename(actual_temp_filepath, filepath)
-
-            save_time = time.time() - save_start
-            file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
-
-            print(f"[RecordingManager] ✅ Saved successfully!")
-            print(f"  - File: {filename}")
-            print(f"  - Frames: {len(data_buffer)}")
-            print(f"  - Size: {file_size_mb:.2f} MB")
-            print(f"  - Time: {save_time:.2f}s")
-
-            return True
-
-        except Exception as e:
-            print(f"[RecordingManager] ❌ Failed to save recording: {e}")
-            import traceback
-            traceback.print_exc()
-
-            # Clean up temp file if it exists
-            actual_temp_filepath = temp_filepath + ".npz"
-            if os.path.exists(actual_temp_filepath):
-                try:
-                    os.remove(actual_temp_filepath)
-                    print(f"[RecordingManager] Cleaned up temporary file")
-                except:
-                    pass
-
-            return False
-
-    def _organize_data_for_save(self, data_buffer: list, timestamp_us: int) -> dict:
-        """Organize list of frame data into arrays for npz format.
-
-        Args:
-            data_buffer: List of recording data dictionaries (one per frame)
-
-        Returns:
-            Dictionary with organized arrays suitable for np.savez
-        """
-        num_frames = len(data_buffer)
-        print(f"[RecordingManager] Organizing {num_frames} frames...")
-
-        # Validate first frame structure
-        if num_frames == 0:
-            raise ValueError("Data buffer is empty")
-
-        first_frame = data_buffer[0]
-        last_frame = data_buffer[-1]
-        print(f"[RecordingManager] First frame keys: {first_frame.keys()}")
-        print(f"[RecordingManager] Task: {first_frame.get('task', 'N/A')}")
-
-        # Initialize storage
-        organized = {
-            'schema_version': np.array("twist2_episode_v2"),
-            'task': data_buffer[0]['task'],  # Task name (scalar)
-            'num_frames': num_frames,
-
-            # Human data
-            'human_hand_left': np.zeros((num_frames, 7), dtype=np.float32),
-            'human_hand_right': np.zeros((num_frames, 7), dtype=np.float32),
-            'human_neck': np.zeros((num_frames, 2), dtype=np.float32),
-            'pico_left_grip_binary': np.zeros(num_frames, dtype=np.bool_),
-            'pico_right_grip_binary': np.zeros(num_frames, dtype=np.bool_),
-            'pico_left_close_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
-            'pico_right_close_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
-            'pico_left_open_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
-            'pico_right_open_trigger_binary': np.zeros(num_frames, dtype=np.bool_),
-
-            # Robot data
-            'robot_qpos_before_decimation': np.zeros((num_frames, 29), dtype=np.float32),
-            'robot_qvel_before_decimation': np.zeros((num_frames, 29), dtype=np.float32),
-            'robot_root_position': np.zeros((num_frames, 3), dtype=np.float32),
-            'robot_root_orientation': np.zeros((num_frames, 4), dtype=np.float32),
-            # Root velocities - both local and world frame
-            'robot_root_lin_vel_local': np.zeros((num_frames, 3), dtype=np.float32),
-            'robot_root_ang_vel_local': np.zeros((num_frames, 3), dtype=np.float32),
-            'robot_root_lin_vel_world': np.zeros((num_frames, 3), dtype=np.float32),
-            'robot_root_ang_vel_world': np.zeros((num_frames, 3), dtype=np.float32),
-            'robot_twist2_inference_qpos': np.zeros((num_frames, 29), dtype=np.float32),
-            'robot_action_mimic': np.zeros((num_frames, 35), dtype=np.float32),
-            'robot_obs_buf': np.zeros((num_frames, 1432), dtype=np.float32),  # 127*11+35 = 1432
-            'vla_state': np.zeros((num_frames, VLA_ROBOT_CURRENT_LOCAL_V3_STATE_DIM), dtype=np.float32),
-            'vla_state_root_rot6d': np.zeros((num_frames, 6), dtype=np.float32),
-            'vla_state_dof_pos_29': np.zeros((num_frames, 29), dtype=np.float32),
-            'vla_state_dof_vel_29': np.zeros((num_frames, 29), dtype=np.float32),
-            'vla_action': np.zeros((num_frames, VLA_ROBOT_CURRENT_LOCAL_V3_ACTION_DIM), dtype=np.float32),
-            'vla_action_root_xy_delta': np.zeros((num_frames, 2), dtype=np.float32),
-            'vla_action_root_z': np.zeros((num_frames, 1), dtype=np.float32),
-            'vla_action_root_rot6d': np.zeros((num_frames, 6), dtype=np.float32),
-            'vla_action_joint_pos_29': np.zeros((num_frames, 29), dtype=np.float32),
-            'vla_action_hand_binary': np.zeros((num_frames, 2), dtype=np.float32),
-            'vla_action_hand_binary_2': np.zeros((num_frames, 2), dtype=np.float32),
-
-            # System data
-            'system_control_frequency': np.zeros(num_frames, dtype=np.float32),
-            'system_decimation': np.zeros(num_frames, dtype=np.int32),
-            'system_physics_dt': np.zeros(num_frames, dtype=np.float32),
-            'system_timestamp': np.zeros(num_frames, dtype=np.float64),
-        }
-        episode_init_meta = first_frame.get("episode_init_meta", {})
-        if isinstance(episode_init_meta, dict):
-            seed_value = episode_init_meta.get("object_seed")
-            if seed_value is not None:
-                organized["episode_object_seed"] = np.array(int(seed_value), dtype=np.int64)
-            seed_source = episode_init_meta.get("object_seed_source")
-            if seed_source:
-                organized["episode_object_seed_source"] = np.array(str(seed_source))
-        rerecord_final_reward = last_frame.get("rerecord_final_reward")
-        if rerecord_final_reward is not None:
-            organized["rerecord_final_reward"] = np.array(float(rerecord_final_reward), dtype=np.float32)
-        rerecord_max_reward = last_frame.get("rerecord_max_reward")
-        if rerecord_max_reward is not None:
-            organized["rerecord_max_reward"] = np.array(float(rerecord_max_reward), dtype=np.float32)
-        rerecord_any_success = last_frame.get("rerecord_any_success")
-        if rerecord_any_success is not None:
-            organized["rerecord_any_success"] = np.array(bool(rerecord_any_success), dtype=np.bool_)
-
-        first_robot = first_frame.get('robot', {})
-        first_torque = first_robot.get('applied_torque_before_decimation')
-        if first_torque is not None:
-            organized['robot_applied_torque_before_decimation'] = np.zeros(
-                (num_frames, len(first_torque)), dtype=np.float32
-            )
-        first_contact_forces = first_robot.get('body_net_contact_forces')
-        if first_contact_forces is not None:
-            organized['robot_body_net_contact_forces'] = np.zeros(
-                (num_frames,) + np.asarray(first_contact_forces).shape, dtype=np.float32
-            )
-
-        # Store observation semantics (same for all frames, store once)
-        organized['observation_semantics'] = json.dumps(data_buffer[0]['robot']['observation']['semantics'])
-
-        # Lists for variable-size data
-        human_smplx_list = []
-        human_info_list = []
-        vision_indices = list(range(num_frames))
-        front_rgb_list = []
-        front_depth_list = []
-        front_frame_indices = []
-        left_wrist_rgb_list = []
-        left_wrist_depth_list = []
-        left_wrist_frame_indices = []
-        right_wrist_rgb_list = []
-        right_wrist_depth_list = []
-        right_wrist_frame_indices = []
-
-        # Fill arrays frame by frame
-        for i, frame_data in enumerate(data_buffer):
-            # Human data
-            organized['human_hand_left'][i] = frame_data['human']['hand_control']['left']
-            organized['human_hand_right'][i] = frame_data['human']['hand_control']['right']
-            organized['human_neck'][i] = frame_data['human']['hand_control']['neck']
-            controller_binary = frame_data['human'].get('controller_binary', {})
-            organized['pico_left_grip_binary'][i] = bool(controller_binary.get('left_grip_binary', False))
-            organized['pico_right_grip_binary'][i] = bool(controller_binary.get('right_grip_binary', False))
-            organized['pico_left_close_trigger_binary'][i] = bool(controller_binary.get('left_close_trigger_binary', False))
-            organized['pico_right_close_trigger_binary'][i] = bool(controller_binary.get('right_close_trigger_binary', False))
-            organized['pico_left_open_trigger_binary'][i] = bool(controller_binary.get('left_open_trigger_binary', False))
-            organized['pico_right_open_trigger_binary'][i] = bool(controller_binary.get('right_open_trigger_binary', False))
-
-            # Store SMPLX data (variable size, store as list)
-            human_smplx_list.append(frame_data['human']['smplx_data_before_gmr'])
-            human_info_list.append(frame_data['human']['human_info'])
-
-            # Robot data
-            organized['robot_qpos_before_decimation'][i] = frame_data['robot']['qpos_before_decimation']
-            organized['robot_qvel_before_decimation'][i] = frame_data['robot']['qvel_before_decimation']
-            organized['robot_root_position'][i] = frame_data['robot']['root_position']
-            organized['robot_root_orientation'][i] = frame_data['robot']['root_orientation']
-            # Root velocities - both local and world frame
-            organized['robot_root_lin_vel_local'][i] = frame_data['robot']['root_lin_vel_local']
-            organized['robot_root_ang_vel_local'][i] = frame_data['robot']['root_ang_vel_local']
-            organized['robot_root_lin_vel_world'][i] = frame_data['robot']['root_lin_vel_world']
-            organized['robot_root_ang_vel_world'][i] = frame_data['robot']['root_ang_vel_world']
-            organized['robot_twist2_inference_qpos'][i] = frame_data['robot']['twist2_inference_qpos']
-            organized['robot_action_mimic'][i] = frame_data['robot']['action_mimic']
-            organized['robot_obs_buf'][i] = frame_data['robot']['observation']['obs_buf']
-            organized['vla_state'][i] = frame_data['robot']['vla_state']
-            organized['vla_state_root_rot6d'][i] = frame_data['robot']['vla_state'][:6]
-            organized['vla_state_dof_pos_29'][i] = frame_data['robot']['vla_state'][6:35]
-            organized['vla_state_dof_vel_29'][i] = frame_data['robot']['vla_state'][35:64]
-            organized['vla_action'][i] = frame_data['robot']['vla_action']
-            organized['vla_action_root_xy_delta'][i] = frame_data['robot']['vla_action'][:2]
-            organized['vla_action_root_z'][i] = frame_data['robot']['vla_action'][2:3]
-            organized['vla_action_root_rot6d'][i] = frame_data['robot']['vla_action'][3:9]
-            organized['vla_action_joint_pos_29'][i] = frame_data['robot']['vla_action'][9:38]
-            organized['vla_action_hand_binary'][i] = frame_data['robot']['vla_action'][38:40]
-            organized['vla_action_hand_binary_2'][i] = frame_data['robot']['vla_action'][38:40]
-            if 'robot_applied_torque_before_decimation' in organized:
-                torque = frame_data['robot'].get('applied_torque_before_decimation')
-                if torque is not None:
-                    organized['robot_applied_torque_before_decimation'][i] = torque
-            if 'robot_body_net_contact_forces' in organized:
-                contact_forces = frame_data['robot'].get('body_net_contact_forces')
-                if contact_forces is not None:
-                    organized['robot_body_net_contact_forces'][i] = contact_forces
-
-            # Vision data (only store selected frames)
-            if i in vision_indices:
-                vision = frame_data['robot']['vision']
-
-                rgb = vision.get('rgb')
-                depth = vision.get('depth')
-                if rgb is not None:
-                    front_rgb_list.append(rgb)
-                    front_frame_indices.append(i)
-                if depth is not None:
-                    front_depth_list.append(depth)
-
-                left_rgb = vision.get('left_wrist_rgb')
-                left_depth = vision.get('left_wrist_depth')
-                if left_rgb is not None:
-                    left_wrist_rgb_list.append(left_rgb)
-                    left_wrist_frame_indices.append(i)
-                if left_depth is not None:
-                    left_wrist_depth_list.append(left_depth)
-
-                right_rgb = vision.get('right_wrist_rgb')
-                right_depth = vision.get('right_wrist_depth')
-                if right_rgb is not None:
-                    right_wrist_rgb_list.append(right_rgb)
-                    right_wrist_frame_indices.append(i)
-                if right_depth is not None:
-                    right_wrist_depth_list.append(right_depth)
-
-            # System data
-            organized['system_control_frequency'][i] = frame_data['system']['control_frequency']
-            organized['system_decimation'][i] = frame_data['system']['decimation']
-            organized['system_physics_dt'][i] = frame_data['system']['physics_dt']
-            organized['system_timestamp'][i] = frame_data['system']['timestamp']
-
-        # Add variable-size data
-        organized['human_smplx_data'] = json.dumps(human_smplx_list)
-        organized['human_info_data'] = json.dumps(human_info_list)
-        add_env_object_frame_arrays(organized, data_buffer)
-        add_episode_init_env_object_fields(organized, first_frame.get("episode_init_env"))
-
-        # Add vision data
-        if front_rgb_list:
-            fps = float(np.clip(np.nanmedian(organized["system_control_frequency"]), 1.0, 240.0))
-            organized['vision_storage_format'] = np.array("video_v1")
-            _store_optional_camera_stream(
-                organized,
-                save_dir=self.save_dir,
-                task_name=self.task_name,
-                timestamp_us=timestamp_us,
-                fps=fps,
-                frames=front_rgb_list,
-                depth_frames=front_depth_list,
-                frame_indices=front_frame_indices,
-                rgb_key='vision_rgb',
-                depth_key='vision_depth',
-                indices_key='vision_frame_indices',
-                video_path_key='vision_rgb_video_path',
-                video_fps_key='vision_rgb_video_fps',
-                video_num_frames_key='vision_rgb_video_num_frames',
-                video_suffix='front_rgb',
-            )
-            if _store_optional_camera_stream(
-                organized,
-                save_dir=self.save_dir,
-                task_name=self.task_name,
-                timestamp_us=timestamp_us,
-                fps=fps,
-                frames=left_wrist_rgb_list,
-                depth_frames=left_wrist_depth_list,
-                frame_indices=left_wrist_frame_indices,
-                rgb_key='vision_left_wrist_rgb',
-                depth_key='vision_left_wrist_depth',
-                indices_key='vision_left_wrist_frame_indices',
-                video_path_key='vision_left_wrist_rgb_video_path',
-                video_fps_key='vision_left_wrist_rgb_video_fps',
-                video_num_frames_key='vision_left_wrist_rgb_video_num_frames',
-                video_suffix='left_wrist_rgb',
-            ):
-                organized['schema_version'] = np.array("twist2_episode_v3_multicam")
-            if _store_optional_camera_stream(
-                organized,
-                save_dir=self.save_dir,
-                task_name=self.task_name,
-                timestamp_us=timestamp_us,
-                fps=fps,
-                frames=right_wrist_rgb_list,
-                depth_frames=right_wrist_depth_list,
-                frame_indices=right_wrist_frame_indices,
-                rgb_key='vision_right_wrist_rgb',
-                depth_key='vision_right_wrist_depth',
-                indices_key='vision_right_wrist_frame_indices',
-                video_path_key='vision_right_wrist_rgb_video_path',
-                video_fps_key='vision_right_wrist_rgb_video_fps',
-                video_num_frames_key='vision_right_wrist_rgb_video_num_frames',
-                video_suffix='right_wrist_rgb',
-            ):
-                organized['schema_version'] = np.array("twist2_episode_v3_multicam")
-
-        return organized
-
-    def start_recording(self):
-        """Start a new recording session."""
-        if self.is_recording:
-            print(f"[RecordingManager] ⚠️ Already recording, ignoring start command")
-            return
-
-        self.is_recording = True
-        self.recording_buffer = []
-        self.frame_count = 0
-        print(f"[RecordingManager] 🔴 Recording started")
-
-    def add_frame(self, frame_data: dict):
-        """Add a frame to the recording buffer.
-
-        Args:
-            frame_data: Dictionary containing all recording data for this frame
-        """
-        if not self.is_recording:
-            return
-
-        # Check frame limit
-        if self.frame_count >= self.max_frames:
-            print(f"[RecordingManager] ⚠️ Max frames ({self.max_frames}) reached, stopping recording")
-            self.save_recording()
-            return
-
-        # Deep copy to avoid data corruption from subsequent modifications
-        frame_copy = copy.deepcopy(frame_data)
-        self.recording_buffer.append(frame_copy)
-        self.frame_count += 1
-
-    def save_recording(self, completion_callback=None):
-        """Save the current recording and stop recording.
-
-        Args:
-            completion_callback: Optional callback function(success: bool) called when save completes
-        """
-        if not self.is_recording:
-            print(f"[RecordingManager] ⚠️ Not recording, nothing to save")
-            return
-
-        if len(self.recording_buffer) == 0:
-            print(f"[RecordingManager] ⚠️ Recording buffer is empty, nothing to save")
-            self.is_recording = False
-            return
-
-        # Stop recording
-        self.is_recording = False
-
-        # Generate timestamp (microseconds for uniqueness)
-        timestamp_us = int(time.time() * 1_000_000)
-
-        # Check queue size
-        if self.save_queue.full():
-            print(f"[RecordingManager] ⚠️ Save queue is full, waiting for previous saves to complete...")
-
-        # Queue the save task (this will block if queue is full)
-        print(f"[RecordingManager] 📦 Queuing {len(self.recording_buffer)} frames for save...")
-        self.save_queue.put((self.recording_buffer, timestamp_us, completion_callback))
-
-        # Clear buffer
-        self.recording_buffer = []
-        self.frame_count = 0
-
-        print(f"[RecordingManager] 💾 Recording queued for save (timestamp: {timestamp_us})")
-
-    def cancel_recording(self):
-        """Cancel the current recording without saving."""
-        if not self.is_recording:
-            print(f"[RecordingManager] ⚠️ Not recording, nothing to cancel")
-            return
-
-        self.is_recording = False
-        frame_count = len(self.recording_buffer)
-        self.recording_buffer = []
-        self.frame_count = 0
-
-        print(f"[RecordingManager] ❌ Recording cancelled ({frame_count} frames discarded)")
-
-    def get_active_worker_count(self) -> int:
-        with self._state_lock:
-            return int(self._active_workers)
-
-    def get_pending_save_count(self) -> int:
-        return int(self.save_queue.qsize() + self.get_active_worker_count())
-
-    def shutdown(self):
-        """Shutdown the recording manager and wait for pending saves."""
-        print(f"[RecordingManager] Shutting down...")
-
-        # Stop recording if active
-        if self.is_recording:
-            print(f"[RecordingManager] Recording in progress, cancelling...")
-            self.cancel_recording()
-
-        # Wait for queue to empty
-        if not self.save_queue.empty():
-            print(f"[RecordingManager] Waiting for {self.save_queue.qsize()} pending saves...")
-            self.save_queue.join()
-
-        # Stop worker thread
-        self.thread_running = False
-        for _ in self.save_threads:
-            self.save_queue.put(None)  # Poison pill
-
-        for save_thread in self.save_threads:
-            if save_thread.is_alive():
-                save_thread.join(timeout=10.0)
-                if save_thread.is_alive():
-                    print(f"[RecordingManager] ⚠️ Save thread did not stop gracefully")
-
-        print(f"[RecordingManager] Shutdown complete")
-
+    ) -> None:
+        super().__init__(
+            save_dir=save_dir,
+            task_name=task_name,
+            organize_fn=organize_twist2_episode_data,
+            max_frames=max_frames,
+            max_save_workers=max_save_workers,
+            max_queue_size=max_queue_size,
+        )
 
 class TWIST2ActionProvider(ActionProvider):
     """Action provider based on DDS"""
@@ -1993,14 +1744,11 @@ class TWIST2ActionProvider(ActionProvider):
             print(f"[{self.name}] 💾 Finalizing replay rerecord before exit")
             self.recording_manager.save_recording()
         if self._exit_when_replay_complete:
-            sim = getattr(self.env, "sim", None)
-            stop_fn = getattr(sim, "stop", None)
-            if callable(stop_fn):
-                try:
-                    stop_fn()
-                    print(f"[{self.name}] Requested env.sim.stop() after replay completion")
-                except Exception as exc:
-                    print(f"[{self.name}] env.sim.stop() after replay completion failed: {exc}")
+            # Do not call env.sim.stop() here. Stopping the timeline fires Isaac Lab's
+            # stop handler, which spins in `while not is_playing(): self.render()` and
+            # never returns in headless mode. The main loop polls
+            # should_exit_after_replay_complete(), so flagging completion is enough.
+            print(f"[{self.name}] Replay complete; main loop will exit on the next check")
 
     def should_exit_after_replay_complete(self) -> bool:
         if not self._exit_when_replay_complete:

@@ -21,7 +21,7 @@ HumanoidArena uses two environments because Isaac Lab and LeRobot have different
 
 | Environment | Python | Use |
 | --- | --- | --- |
-| `unitree_sim_env` | 3.11 | Isaac Sim, Isaac Lab, teleoperation, replay, rerecord, evaluation workers |
+| `unitree_sim_env_isaaclab5_0` | 3.11 | Isaac Sim, Isaac Lab, teleoperation, replay, rerecord, evaluation workers |
 | `lerobot` | 3.12+ | LeRobot training and VLA policy serving |
 
 ## 3. Optional Dry Run Installer
@@ -44,8 +44,8 @@ bash isaaclab_twist2_g1/tools/setup_humanoidarena_envs.sh --execute
 Create and activate the environment:
 
 ```bash
-conda create -n unitree_sim_env python=3.11
-conda activate unitree_sim_env
+conda create -n unitree_sim_env_isaaclab5_0 python=3.11
+conda activate unitree_sim_env_isaaclab5_0
 python -m pip install --upgrade pip
 ```
 

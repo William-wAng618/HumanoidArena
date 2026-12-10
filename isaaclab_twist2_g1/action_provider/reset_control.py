@@ -29,6 +29,8 @@ GMR_FRAME_INDEX_KEY = "gmr_frame_index_unitree_g1_with_hands"
 _INPUT_READY_KEYS = {
     "twist2": TWIST2_INPUT_READY_KEY,
     "sonic": SONIC_INPUT_READY_KEY,
+    # The low-latency route is the same SONIC pose stream with a different policy.
+    "sonic_low_latency": SONIC_INPUT_READY_KEY,
     "sonic_joint29": SONIC_JOINT29_INPUT_READY_KEY,
     "mimic_lite": MIMIC_LITE_INPUT_READY_KEY,
 }

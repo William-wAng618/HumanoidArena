@@ -88,8 +88,8 @@ Unified wrapper:
 ```bash
 TWIST2_INPUT_ROOT=/path/to/twist2 \
 SONIC_SOURCE_ROOT=/path/to/sonic \
-TWIST2_PARALLEL_JOBS=2 \
-SONIC_PARALLEL_JOBS=2 \
+TWIST2_PARALLEL_JOBS=1 \
+SONIC_PARALLEL_JOBS=1 \
 bash isaaclab_twist2_g1/run_rerecord.sh
 ```
 

@@ -184,6 +184,13 @@ def parse_args() -> argparse.Namespace:
         help="Do not create or record left/right wrist cameras during rerecord.",
     )
     parser.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        default=False,
+        help=("Stop the whole batch when one episode fails. Default is to continue "
+              "and report the failure in the summary."),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         default=False,
@@ -328,8 +335,20 @@ def read_rerecord_metrics(npz_path: Path) -> tuple[float | None, float | None, b
         return final_reward, max_reward, any_success
 
 
+def _is_finished_npz(path: Path) -> bool:
+    """True for a completed episode, false for the recorder's in-progress temp file.
+
+    The recording manager streams to `<task>_<ts>_temp.npz` and renames it when the
+    write completes. Treating the temp file as output makes the watchdog SIGINT a
+    half-written episode and then fails to read it back.
+    """
+    return path.suffix == ".npz" and not path.stem.endswith("_temp")
+
+
 def find_new_npz_files(output_dir: Path, before_files: set[Path]) -> list[Path]:
-    after_files = {path.resolve() for path in output_dir.glob("*.npz")}
+    after_files = {
+        path.resolve() for path in output_dir.glob("*.npz") if _is_finished_npz(path)
+    }
     return sorted(after_files - before_files, key=lambda path: path.stat().st_mtime)
 
 
@@ -445,6 +464,11 @@ def wait_for_rerecord_completion(
     last_size = -1
 
     while True:
+        # A clean exit is the normal path: the sim stops itself once the replay ends.
+        # Only fall back to the output-stability watchdog when it does not.
+        if process.poll() is not None:
+            return process.returncode, bool(find_new_npz_files(output_dir, before_npz)), timed_out
+
         if timeout_seconds > 0 and time.time() - start_time > timeout_seconds:
             timed_out = True
             try:
@@ -645,7 +669,14 @@ def execute_job(
         move_tree_contents(temp_output_dir, output_dir)
         remove_dir_if_empty(temp_output_dir, output_root / ".tmp_rerecord")
         rerecorded_npz = (output_dir / rerecorded_tmp_npz.name).resolve()
-        final_reward, max_reward, any_success = read_rerecord_metrics(rerecorded_npz)
+        try:
+            final_reward, max_reward, any_success = read_rerecord_metrics(rerecorded_npz)
+        except Exception as exc:
+            # A truncated npz must fail this episode, not abort the whole run.
+            log_handle.write(f"[rerecord] cannot read metrics from {rerecorded_npz}: {exc}\n")
+            log_handle.flush()
+            status = "invalid_output"
+            rerecorded_npz = None
 
     with print_lock:
         if status == "success":
@@ -707,6 +738,7 @@ def worker_loop(
     runtime_config,
     print_lock: threading.Lock,
     stop_event: threading.Event,
+    stop_on_error: bool,
     summary_lock: threading.Lock,
     summary_path: Path,
 ) -> list[dict[str, Any]]:
@@ -727,7 +759,7 @@ def worker_loop(
             summary_path=summary_path,
         )
         results.append(result)
-        if result["status"] not in {"success", "dry_run"}:
+        if result["status"] not in {"success", "dry_run"} and stop_on_error:
             stop_event.set()
             break
     return results
@@ -814,6 +846,7 @@ def main() -> int:
                 runtime_config=runtime_config,
                 print_lock=print_lock,
                 stop_event=stop_event,
+                stop_on_error=bool(getattr(args, "stop_on_error", False)),
                 summary_lock=summary_lock,
                 summary_path=summary_path,
             )

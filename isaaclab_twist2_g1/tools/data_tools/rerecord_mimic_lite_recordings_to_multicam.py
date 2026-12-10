@@ -272,6 +272,13 @@ def parse_args() -> argparse.Namespace:
         help="Do not pass --enable_dex3_dds.",
     )
     parser.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        default=False,
+        help=("Stop the whole batch when one episode fails. Default is to continue "
+              "and report the failure in the summary."),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         default=False,
@@ -650,8 +657,20 @@ def build_jobs(args: argparse.Namespace) -> list[dict[str, object]]:
     return jobs
 
 
+def _is_finished_npz(path: Path) -> bool:
+    """True for a completed episode, false for the recorder's in-progress temp file.
+
+    The recording manager streams to `<task>_<ts>_temp.npz` and renames it when the
+    write completes. Treating the temp file as output makes the watchdog SIGINT a
+    half-written episode and then fails to read it back.
+    """
+    return path.suffix == ".npz" and not path.stem.endswith("_temp")
+
+
 def find_new_npz_files(output_dir: Path, before_files: set[Path]) -> list[Path]:
-    after_files = {path.resolve() for path in output_dir.glob("*.npz")}
+    after_files = {
+        path.resolve() for path in output_dir.glob("*.npz") if _is_finished_npz(path)
+    }
     return sorted(after_files - before_files, key=lambda path: path.stat().st_mtime)
 
 
@@ -745,6 +764,11 @@ def wait_for_rerecord_completion(
     last_size = -1
 
     while True:
+        # A clean exit is the normal path: the sim stops itself once the replay ends.
+        # Only fall back to the output-stability watchdog when it does not.
+        if process.poll() is not None:
+            return process.returncode, bool(find_new_npz_files(output_dir, before_npz)), timed_out
+
         if timeout_seconds > 0 and time.time() - start_time > timeout_seconds:
             timed_out = True
             try:
