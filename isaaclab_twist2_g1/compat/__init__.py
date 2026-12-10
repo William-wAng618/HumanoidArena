@@ -34,6 +34,7 @@ def patch_articulation_friction_writeback() -> bool:
         True when the shim was installed.
     """
     try:
+        from isaacsim.core.version import get_version
         from isaaclab.assets.articulation.articulation import Articulation
     except Exception as exc:  # pragma: no cover - simulation-only import
         logger.debug("Articulation friction shim skipped: %s", exc)
@@ -55,6 +56,10 @@ def patch_articulation_friction_writeback() -> bool:
 
     def patched(self, joint_friction_coeff, joint_ids=None, env_ids=None):
         result = original(self, joint_friction_coeff, joint_ids=joint_ids, env_ids=env_ids)
+        # Only the Isaac Sim >= 5 branch in the original is missing the write-back;
+        # below 5.0 it already calls set_dof_friction_coefficients and returns.
+        if int(get_version()[2]) < 5:
+            return result
         # _process_actuators_cfg calls us with env_ids omitted for every environment,
         # so the whole-tensor path is the common case; index only when narrowed.
         props = self.root_physx_view.get_dof_friction_properties()
