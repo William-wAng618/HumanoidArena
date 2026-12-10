@@ -173,3 +173,39 @@ python isaaclab_twist2_g1/tools/data_tools/verify_lerobot_rotlocal_v3.py   --dat
 ```
 
 The verifier checks the schema, robot type, image frame alignment, action reconstruction, and hand binary values.
+
+## 29-DoF joint ordering
+
+`observation.state[6:64]` and `action[9:38]` are both in the **canonical G1 29-DoF order**,
+defined by `CANONICAL_G1_JOINT_NAMES_29` in `action_provider/vla_smpl_runtime.py`:
+
+```text
+ 0 left_hip_pitch_joint      15 left_shoulder_roll_joint
+ 1 right_hip_pitch_joint     16 right_shoulder_roll_joint
+ 2 waist_yaw_joint           17 left_ankle_roll_joint
+ 3 left_hip_roll_joint       18 right_ankle_roll_joint
+ 4 right_hip_roll_joint      19 left_shoulder_yaw_joint
+ 5 waist_roll_joint          20 right_shoulder_yaw_joint
+ 6 left_hip_yaw_joint        21 left_elbow_joint
+ 7 right_hip_yaw_joint       22 right_elbow_joint
+ 8 waist_pitch_joint         23 left_wrist_roll_joint
+ 9 left_knee_joint           24 right_wrist_roll_joint
+10 right_knee_joint          25 left_wrist_pitch_joint
+11 left_shoulder_pitch_joint 26 right_wrist_pitch_joint
+12 right_shoulder_pitch_joint 27 left_wrist_yaw_joint
+13 left_ankle_pitch_joint    28 right_wrist_yaw_joint
+14 right_ankle_pitch_joint
+```
+
+This is interleaved left/right by joint family, not the Sim/IsaacGym per-limb order.
+
+### Source NPZ ordering differs for TWIST2
+
+TWIST2 `.npz` files store joints in a different, per-limb order
+(`TWIST2_G1_JOINT_NAMES_29`: left leg 0-5, right leg 6-11, waist 12-14, left arm 15-21,
+right arm 22-28). `twist2lerobot_rotlocal_v3.py` converts with
+`reorder_twist2_to_canonical_29()` before writing, so the released dataset is in
+canonical order. SONIC npz files already store canonical order and need no remap.
+
+Both name lists live in `action_provider/vla_smpl_runtime.py`; the index maps are
+`TWIST2_TO_CANONICAL_INDEX_29` and `CANONICAL_TO_TWIST2_INDEX_29`.
