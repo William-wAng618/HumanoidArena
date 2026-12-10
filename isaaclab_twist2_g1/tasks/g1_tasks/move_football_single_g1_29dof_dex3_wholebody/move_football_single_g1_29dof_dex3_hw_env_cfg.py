@@ -51,8 +51,11 @@ GOAL_REFERENCE_LINE_COLOR = (1.0, 1.0, 1.0)
 class FootballTableSceneCfg(TableFootballSceneCfgWH):
     """Football table scene with G1 29DOF Dex3 wholebody robot."""
 
-    # Optional real-scene background for football-in-real-scene evaluation.
-    # The path can be overridden by YAML at scene.room.spawn.usd_path.
+    # Optional backdrop for football-in-real-scene evaluation. The real-scene
+    # ipark backdrop that used to live under assets/objects/real_scene has been
+    # retired from the asset package, so no default path is baked in here:
+    # supply one via YAML at scene.room.spawn.usd_path if the backdrop is wanted.
+    # Left as null in every shipped env config.
     room = AssetBaseCfg(
         prim_path="/World/envs/env_.*/Room",
         init_state=AssetBaseCfg.InitialStateCfg(
@@ -60,7 +63,7 @@ class FootballTableSceneCfg(TableFootballSceneCfgWH):
             rot=(1.0, 0.0, 0.0, 0.0),
         ),
         spawn=UsdFileCfg(
-            usd_path=f"{os.environ.get('PROJECT_ROOT')}/assets/objects/real_scene/ipark_t2_505_20260721_gauss_ccm1.usda",
+            usd_path="",
         ),
     )
 
