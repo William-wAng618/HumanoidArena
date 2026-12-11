@@ -33,9 +33,9 @@ Task, recording, image, and model settings belong to the runtime launcher, not t
 | MimicLite | `isaaclab_twist2_g1/run_mimic_lite.sh` |
 
 Every setting in these launchers is a `${VAR:-default}` assignment, so override it on
-the command line instead of editing the file. `DRY_RUN=1` prints the assembled
-`sim_main.py` command and exits without starting Isaac Sim, which is the quickest way
-to confirm a configuration before spending a session on it:
+the command line. `DRY_RUN=1` prints the assembled `sim_main.py` command and exits
+without starting Isaac Sim, which confirms a configuration before spending a session
+on it:
 
 ```bash
 DRY_RUN=1 bash isaaclab_twist2_g1/run_twist2.sh
@@ -74,6 +74,23 @@ The GMR tracker publisher used by TWIST2, SONIC joint29, and MimicLite supports 
 | `REDIS_IP` | Redis host used by the GMR publisher. |
 
 The SONIC pose publisher uses `REDIS_HOST` and `REDIS_PORT`. The quick-start commands below assume local Redis. Keep the publisher and runtime on the same Redis instance.
+
+Both publishers run outside Isaac Sim but need the XRoboToolkit SDK, which only the
+GMR environment carries. They resolve it through `CONDA_BASE` instead of the caller's
+`PATH`, check the import before starting, and print the interpreter they picked:
+
+```text
+[sonic teleop] python=/path/to/miniconda3/envs/gmr/bin/python
+```
+
+| Override | Effect |
+| --- | --- |
+| `GMR_CONDA_ENV_NAME` | use a different conda env for the publisher (default `gmr`) |
+| `GMR_PYTHON` | use an explicit interpreter (`run_twist2_teleop_server.sh`) |
+| `PYTHON_BIN` | use an explicit interpreter (`run_sonic_teleop_server.sh`) |
+
+A missing `xrobotoolkit_sdk` fails immediately with the interpreter named, instead of
+an ImportError once streaming is expected to start.
 
 ## 3. Start Teleoperation
 

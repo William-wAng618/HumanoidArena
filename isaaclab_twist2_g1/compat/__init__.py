@@ -16,19 +16,14 @@ logger = logging.getLogger(__name__)
 def patch_articulation_friction_writeback() -> bool:
     """Restore joint friction write-back for Isaac Sim >= 5.0 on IsaacLab < 2.3.
 
-    IsaacLab 2.2.0 `Articulation.write_joint_friction_coefficient_to_sim` fetches
-    the friction properties, mutates the local copy, and returns without pushing
-    them back to PhysX. On Isaac Sim >= 5.0 that branch is the only path for the
-    static coefficient, so an actuator `friction` is silently dropped and the
-    joints run with the material default instead.
+    IsaacLab 2.2.0 `Articulation.write_joint_friction_coefficient_to_sim` mutates a
+    local copy of the PhysX friction properties and returns without writing them
+    back. On Isaac Sim >= 5.0 that branch is the only path for the static
+    coefficient, so a configured actuator `friction` never reaches the solver and
+    the joint runs with the material default. Only G129_CFG_MIMIC_LITE sets it.
 
-    The drop only matters for a task that actually configures friction: only
-    G129_CFG_MIMIC_LITE does (0.01 per joint group). That is why a mimic_lite
-    episode recorded on a fixed IsaacLab diverges when replayed on an unfixed
-    one - the error starts at 1e-6 rad and reaches 17.8 rad inside one episode.
-
-    Upstream fixed this in 2.3.0 by calling `set_dof_friction_properties` after
-    the mutation. Apply the same call here and leave 2.3.0+ untouched.
+    This applies the same `set_dof_friction_properties` call that IsaacLab 2.3.0
+    makes, and leaves 2.3.0 and later untouched.
 
     Returns:
         True when the shim was installed.

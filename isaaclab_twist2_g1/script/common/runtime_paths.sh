@@ -15,16 +15,15 @@ SONIC_POLICY_ROOT="${SONIC_POLICY_ROOT:-${GROOT_ROOT}/gear_sonic_deploy/policy/r
 SONIC_LOW_LATENCY_POLICY_ROOT="${SONIC_LOW_LATENCY_POLICY_ROOT:-${GROOT_ROOT}/gear_sonic_deploy/policy/low_latency}"
 
 CONDA_BASE="${CONDA_BASE:-}"
-# IsaacLab release/2.2.0 baseline, matching the environment the released data was
-# captured with. Both conda envs ship the same Isaac Sim build; the IsaacLab
-# version is what decides whether a replay reproduces its recording.
-#
-# mimic_lite additionally needs compat.patch_articulation_friction_writeback():
-# 2.2.0 drops the joint friction write-back for Isaac Sim >= 5.0, so the
-# friction configured by G129_CFG_MIMIC_LITE never reaches PhysX. run_mimic_lite*
-# install that shim automatically.
+# IsaacLab release/2.2.0, the release the published recordings were captured with.
+# Both conda envs ship the same Isaac Sim build; the IsaacLab version is what
+# decides whether a replay reproduces its recording. The mimic_lite path also needs
+# compat.patch_articulation_friction_writeback(), which the launchers install.
 ISAACLAB_CONDA_ENV_NAME="${ISAACLAB_CONDA_ENV_NAME:-unitree_sim_env}"
 LEROBOT_CONDA_ENV_NAME="${LEROBOT_CONDA_ENV_NAME:-lerobot}"
+# The teleop publishers run outside Isaac Sim and need the XRoboToolkit SDK, which
+# only this environment carries.
+GMR_CONDA_ENV_NAME="${GMR_CONDA_ENV_NAME:-gmr}"
 
 conda_base_has_required_envs() {
   local base="$1"
@@ -80,5 +79,15 @@ if [[ -z "${SERVER_PYTHON:-}" && -n "${CONDA_BASE}" ]]; then
 fi
 SERVER_PYTHON="${SERVER_PYTHON:-python}"
 
+# GMR interpreter: used by both teleop publishers. Kept next to the other
+# resolvers so every launcher reads interpreters from one place.
+# Absent by design when the GMR env is not installed: the teleop publishers report
+# that clearly instead of running under some unrelated interpreter.
+if [[ -z "${GMR_PYTHON:-}" && -n "${CONDA_BASE}" ]]; then
+  if [[ -x "${CONDA_BASE}/envs/${GMR_CONDA_ENV_NAME}/bin/python" ]]; then
+    GMR_PYTHON="${CONDA_BASE}/envs/${GMR_CONDA_ENV_NAME}/bin/python"
+  fi
+fi
+
 export ISAACLAB_ROOT HUMANOIDARENA_ROOT TWIST2_ROOT LEROBOT_ROOT GROOT_ROOT SONIC_POLICY_ROOT SONIC_LOW_LATENCY_POLICY_ROOT
-export CONDA_BASE ISAACLAB_PYTHON SERVER_PYTHON
+export CONDA_BASE ISAACLAB_PYTHON SERVER_PYTHON GMR_PYTHON
