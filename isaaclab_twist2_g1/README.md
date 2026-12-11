@@ -8,20 +8,20 @@
 - [Teleoperation and recording](../docs/01_teleoperation.md)
 - [Data processing](../docs/02_data_pipeline.md)
 - [Evaluation](../docs/03_evaluation.md)
-- [Real2Sim Gaussian scenes](docs/REAL2SIM_GAUSSIAN_SCENE_GUIDE.md)
-- [Real-scene release registry](real_scenes/README.md)
+- [Archived real-scene experiments](../docs/archive/real_scene/README.md)
 
 ## Main Directories
 
 - `action_provider/`: TWIST2, SONIC, and MimicLite control, recording, and replay logic.
 - `tasks/`: Isaac Lab task definitions and environment configuration.
-- `real_scenes/`: versioned scene descriptors, artifact locks, acceptance policies, and small USD wrappers.
-- `assets/objects/real_scene/`: downloaded or server-local runtime payload cache; large assets are not stored in Git.
 - `pico_server/`: Pico bridge and Redis/ZMQ data publishing.
 - `image_server/`: camera streaming helpers.
 - `tools/data_tools/`: rerecording and LeRobot conversion tools.
-- `tools/real_scene/`: real-scene release validation tools.
 - `script/eval_scripts/`: single-run and batch evaluation launch scripts.
+- `sim_runtime/`: the simulation entrypoint split into `cli`, `scene_setup`, `io_bridges`,
+  `eval_video`, and `runner`; `sim_main.py` is a thin four-phase wrapper around it.
+- `script/common/`: shared launch helpers (`launch_common.sh`, `runtime_paths.sh`).
+- `compat/`: runtime shims for behaviour the pinned IsaacLab release gets wrong.
 
 ## Common Entrypoints
 
@@ -29,11 +29,18 @@
 - `run_sonic.sh`: launch SONIC teleoperation and recording.
 - `run_sonic_joint29.sh`: launch the canonical SONIC 29-joint recording route.
 - `run_mimic_lite.sh`: launch MimicLite teleoperation and recording.
-- `run_replay_twist2.sh`: replay TWIST2 recordings.
-- `run_replay_sonic.sh`: replay SONIC recordings.
-- `run_mimic_lite_replay.sh`: replay MimicLite recordings.
-- `run_rerecord.sh`: run rerecording jobs.
+- `run_replay_twist2.sh` / `run_replay_sonic.sh` / `run_mimic_lite_replay.sh`: replay a
+  recorded episode. All three require `REPLAY_FILE` and infer the task, backend, and
+  env config from it: `REPLAY_FILE=/path/to/episode.npz bash run_replay_sonic.sh`.
+- `run_rerecord.sh`: run rerecording jobs (`--stop-on-error` to abort on the first
+  failure instead of finishing the batch).
 - `run_sonic_teleop_server.sh` / `run_twist2_teleop_server.sh`: teleoperation server launchers.
+
+All launch scripts share one runtime entry layer. `script/common/runtime_paths.sh`
+resolves the conda env and interpreters, `script/common/launch_common.sh` holds the
+task/YAML lookup, robot USD selection, Redis cleanup, and command assembly. Every
+script supports `DRY_RUN=1` to print the command it would run and forwards extra
+flags to `sim_main.py`.
 
 For current canonical SONIC V3.1 data, start the GMR server with:
 
@@ -59,23 +66,6 @@ The backends share the `sim_main.py` replay entrypoint:
 
 - `direct_replay`: execute targets stored in the recording.
 - `inference_replay`: rerun backend inference from recorded model input or observations.
-
-## Real-Scene Releases
-
-Real-scene rendering and physics are intentionally separated. NuRec Gaussian assets provide visual appearance, while invisible LiDAR-derived meshes provide collision. Runtime USDZ and USDC payloads live outside Git; the repository stores portable descriptors, hashes, composition wrappers, task YAMLs, and acceptance results.
-
-Validate a deployed scene with:
-
-```bash
-python isaaclab_twist2_g1/tools/real_scene/validate_scene_release.py \
-  --scene-dir isaaclab_twist2_g1/real_scenes/scenes/odin1_colmap_independent_repaired_3dgrut_30k \
-  --asset-dir isaaclab_twist2_g1/assets/objects/real_scene
-```
-
-Current Odin experiment records:
-
-- [English](docs/ODIN1_COLMAP_INDEPENDENT_REPAIRED_3DGRUT_30K_LIDAR_COLLISION.md)
-- [Chinese](docs/ODIN1_COLMAP_INDEPENDENT_REPAIRED_3DGRUT_30K_LIDAR_COLLISION_ZH.md)
 
 ## Format and Protocol References
 

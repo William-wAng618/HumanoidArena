@@ -41,17 +41,28 @@ Use replay to validate a recorded `.npz` without creating a new dataset.
 
 Replay and video capture are best run on a workstation with a working Isaac Sim rendering interface. Headless execution is not recommended for release validation, especially when cameras or video recording are enabled.
 
-TWIST2:
+All replay launchers take the episode through `REPLAY_FILE`. They read the task and
+backend from the npz metadata, so the same command works for any task:
 
 ```bash
-bash isaaclab_twist2_g1/run_replay_twist2.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_replay_twist2.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_replay_sonic.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_mimic_lite_replay.sh
 ```
 
-SONIC:
+Useful knobs, all settable in front of the command:
 
-```bash
-bash isaaclab_twist2_g1/run_replay_sonic.sh
-```
+| Variable | Effect |
+| --- | --- |
+| `DRY_RUN=1` | print the assembled `sim_main.py` command and exit |
+| `EVAL_VIDEO_PATH=/tmp/x.mp4` | record the front camera while replaying |
+| `EVAL_VIDEO_CAMERA=world` | with `EVAL_VIDEO_PATH`, record the scene's third-person camera instead of the front camera |
+| `EXIT_WHEN_REPLAY_COMPLETE=1` | stop at end of episode instead of idling |
+| `ENV_CONFIG_YAML=...` | override the inferred per-task config |
+| `TASK_NAME=...` | override the task read from the npz |
+
+Extra `sim_main.py` flags go after the script name, e.g.
+`... run_replay_sonic.sh --max_steps 30`.
 
 For direct SONIC replay, pass the target recording through `--replay_file`:
 
