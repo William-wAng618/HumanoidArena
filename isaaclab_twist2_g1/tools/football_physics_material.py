@@ -33,7 +33,7 @@ def apply_football_physics_material(
 
         stage = omni.usd.get_context().get_stage()
         if stage is None:
-            print("[football_physics_material] ⚠️ 無有效 stage，跳過")
+            print("[football_physics_material] no valid stage, skipping")
             return False
 
         matches = []
@@ -51,7 +51,7 @@ def apply_football_physics_material(
                     matches = [p]
                     break
         if not matches:
-            print(f"[football_physics_material] ⚠️ 找不到足球 prim: {ball_prim_pattern}")
+            print(f"[football_physics_material] ball prim not found: {ball_prim_pattern}")
             return False
 
         material_path = "/World/FootballPhysicsMaterial"
@@ -73,16 +73,15 @@ def apply_football_physics_material(
                 pass
 
         if bound > 0:
-            print(f"[football_physics_material] ✓ 已套用 restitution={restitution} 到足球 ({bound} 處)")
             return True
-        print("[football_physics_material] ⚠️ 未成功綁定（足球 geometry 可能為 instanced，需修改 USD）")
+        print("[football_physics_material] no ball prim bound; geometry may be instanced")
         return False
 
     except ImportError as e:
-        print(f"[football_physics_material] ⚠️ 無法載入必要模組，跳過: {e}")
+        print(f"[football_physics_material] required modules missing, skipping: {e}")
         return False
     except Exception as e:
-        print(f"[football_physics_material] ⚠️ 套用失敗: {e}")
+        print(f"[football_physics_material] apply failed: {e}")
         import traceback
 
         traceback.print_exc()

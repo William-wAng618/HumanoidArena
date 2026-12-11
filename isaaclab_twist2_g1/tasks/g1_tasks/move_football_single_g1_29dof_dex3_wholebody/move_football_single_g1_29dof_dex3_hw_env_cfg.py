@@ -398,8 +398,6 @@ class MoveFootballG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"football"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -407,8 +405,6 @@ class MoveFootballG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             torch.arange(env.num_envs, device=env.device),
         )
         applied = apply_deterministic_object_resets(self, env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
         self.adjust_task_scene(env, phase="reset")
 
     def _apply_init_adjustments(self, args_cli=None):
@@ -425,7 +421,6 @@ class MoveFootballG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
                 prim_path="/World/GroundPlane",
                 uv_scale=(100.0, 100.0),
             )
-            print(f"[grass_ground_material] before reset apply result: {grass_ok_pre}")
             try:
                 apply_football_physics_material(restitution=0.75)
             except Exception as exc:
@@ -452,12 +447,6 @@ class MoveFootballG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
                 goal_line_width=DEFAULT_LINE_WIDTH * GOAL_REFERENCE_LINE_WIDTH_RATIO,
                 goal_line_color=GOAL_REFERENCE_LINE_COLOR,
             )
-            print(
-                f"[pitch_lines] goal reference lines color={GOAL_REFERENCE_LINE_COLOR}, "
-                f"centers={GOAL_REFERENCE_LINE_ABSOLUTE_CENTERS}, "
-                f"offsets={GOAL_REFERENCE_LINE_RELATIVE_OFFSETS}"
-            )
-            print("[football_runtime] applying foot collision rebuild before first reset")
         except Exception as exc:
             print(f"[football_runtime] setup skipped: {exc}")
 
@@ -470,7 +459,6 @@ class MoveFootballG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
                 prim_path="/World/GroundPlane",
                 uv_scale=(15.0, 15.0),
             )
-            print(f"[grass_ground_material] after reset apply result: {grass_ok_post}")
             try:
                 from tools.semantic_basketball import ensure_semantic_basketballs
 

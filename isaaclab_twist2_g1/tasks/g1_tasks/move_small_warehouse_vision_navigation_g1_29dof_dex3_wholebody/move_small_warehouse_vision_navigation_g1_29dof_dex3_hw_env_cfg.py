@@ -306,8 +306,6 @@ class MoveSmallWarehouseVisionNavigationG129Dex3WholebodyEnvCfg(ManagerBasedRLEn
         applied = self._apply_navigation_layout(
             env,
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -317,8 +315,6 @@ class MoveSmallWarehouseVisionNavigationG129Dex3WholebodyEnvCfg(ManagerBasedRLEn
         applied = self._apply_navigation_layout(
             env,
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _apply_navigation_layout_for_seed(
         self,

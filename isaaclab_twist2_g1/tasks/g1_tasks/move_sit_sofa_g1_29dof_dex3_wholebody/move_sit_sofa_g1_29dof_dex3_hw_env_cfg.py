@@ -132,8 +132,6 @@ class MoveSitSofaG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"carton_obstacle_01", "carton_obstacle_02"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -145,5 +143,3 @@ class MoveSitSofaG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"carton_obstacle_01", "carton_obstacle_02"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
