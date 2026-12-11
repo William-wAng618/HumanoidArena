@@ -182,8 +182,6 @@ class MoveBoxingBagG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
 
     def _reset_object_self(self, env):
         applied = self._apply_boxing_task_object_resets(env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -191,8 +189,6 @@ class MoveBoxingBagG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             torch.arange(env.num_envs, device=env.device),
         )
         applied = self._apply_boxing_task_object_resets(env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _apply_boxing_task_object_resets(self, env):
         if self._replay_initial_env_state_active:

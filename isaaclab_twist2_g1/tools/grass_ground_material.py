@@ -41,7 +41,7 @@ def apply_grass_pbr_to_ground(
         import omni.usd
         from pxr import Sdf, UsdShade, UsdGeom, Usd, Vt, Gf
     except ImportError as e:
-        print(f"[grass_ground_material] ⚠️ 無法載入 omni.usd 或 pxr，跳過草坪材質套用: {e}")
+        print(f"[grass_ground_material] cannot import omni.usd or pxr, skipping: {e}")
         return False
 
     # 解析貼圖目錄
@@ -57,19 +57,17 @@ def apply_grass_pbr_to_ground(
         ["*__Png_albedo.png", "*_albedo.png", "grass_albedo.png"],
     )
     if not albedo_path:
-        print(f"[grass_ground_material] ⚠️ Albedo 貼圖未找到，請參考 {textures_dir}/README.md")
+        print(f"[grass_ground_material] albedo texture not found, see {textures_dir}/README.md")
         return False
 
     # 確保使用絕對路徑（Omniverse 需絕對路徑解析貼圖）
     albedo_path = os.path.abspath(albedo_path)
     textures_dir = os.path.abspath(textures_dir)
-    print(f"[grass_ground_material] 貼圖目錄: {textures_dir}")
-    print(f"[grass_ground_material] Albedo: {albedo_path}")
 
     stage = omni.usd.get_context().get_stage()
     prim = stage.GetPrimAtPath(prim_path)
     if not prim or not prim.IsValid():
-        print(f"[grass_ground_material] ⚠️ 找不到地面 prim: {prim_path}")
+        print(f"[grass_ground_material] ground prim not found: {prim_path}")
         return False
 
     # 收集所有需綁定材質的 mesh（含 prim 本身及其子孫）
@@ -247,8 +245,4 @@ def apply_grass_pbr_to_ground(
                 binding_api.Bind(mtl)
                 bound_count += 1
 
-    print(
-        f"[grass_ground_material] ✅ 草坪 PBR 材質已套用到 {bound_count} 個 mesh，"
-        f"已寫入 st UV 的 mesh: {st_bound_count}"
-    )
     return True

@@ -169,8 +169,6 @@ class MovePickPlaceDoubleDeskG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             selected_record_names={"hammer", "basket"},
         )
         self._invalidate_reward_cache(env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -179,8 +177,6 @@ class MovePickPlaceDoubleDeskG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
         )
         applied = apply_deterministic_object_resets(self, env)
         self._invalidate_reward_cache(env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _deactivate_embedded_room_crate(self, env):
         try:

@@ -464,8 +464,6 @@ class MoveOpenDoorG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"door"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
         self._debug_transform_phase("after_reset_object_self")
 
     def _reset_all_self(self, env):
@@ -479,8 +477,6 @@ class MoveOpenDoorG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"door"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
         self._debug_transform_phase("after_reset_all_self")
 
     def debug_after_startup_reset(self, env, args_cli=None):
@@ -516,8 +512,6 @@ class MoveOpenDoorG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"door"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
         self.reset_open_door_latch(env, reason="reset_object_self")
 
     def _reset_all_self(self, env):
@@ -530,8 +524,6 @@ class MoveOpenDoorG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"door"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
         self.reset_open_door_latch(env, reason="reset_all_self")
 
     def setup_open_door_latch(self, env, env_ids=None, reason: str = "setup"):

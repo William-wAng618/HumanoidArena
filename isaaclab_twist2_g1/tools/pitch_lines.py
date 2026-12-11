@@ -60,7 +60,6 @@ def _get_stage_scale(stage) -> float:
             mpu_f = float(mpu)
             if mpu_f > 0 and mpu_f != 1.0:
                 scale = 1.0 / mpu_f
-                print(f"[pitch_lines] 偵測 metersPerUnit={mpu}，米值已乘 {scale:.0f} 轉為 USD 單位")
                 return scale
         return 1.0
     except Exception:
@@ -73,7 +72,7 @@ def _check_stage_axes(stage) -> None:
         root = stage.GetRootLayer()
         up = root.GetMetadataByKey("upAxis") if root else None
         if up is not None and str(up) != "Z":
-            print(f"[pitch_lines] ⚠️ upAxis={up} (非 Z-up)，標線可能錯位")
+            print(f"[pitch_lines] upAxis={up} is not Z-up; pitch lines may be misplaced")
     except Exception:
         pass
 
@@ -108,7 +107,7 @@ def create_robot_circle(
     try:
         from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
     except ImportError as e:
-        print(f"[pitch_lines] ⚠️ 無法載入 pxr，跳過: {e}")
+        print(f"[pitch_lines] cannot import pxr, skipping: {e}")
         return False
 
     scale = _get_stage_scale(stage)
@@ -165,10 +164,6 @@ def create_robot_circle(
     binding = UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
     binding.Bind(mat)
 
-    print(
-        f"[pitch_lines] 已建立圓圈（Mesh 環形）：圓心 {center}，半徑 {radius}m，線寬 {w}m，"
-        f"{n_segments} 段，line_color={line_color}"
-    )
     return True
 
 
@@ -241,7 +236,7 @@ def create_small_pitch_boundary(
     try:
         from pxr import UsdGeom
     except ImportError as e:
-        print(f"[pitch_lines] ⚠️ 無法載入 pxr: {e}")
+        print(f"[pitch_lines] cannot import pxr: {e}")
         return False
 
     scale = _get_stage_scale(stage)
@@ -265,7 +260,6 @@ def create_small_pitch_boundary(
         line_color,
     )
 
-    print(f"[pitch_lines] 已建立球場邊線：{2*grass_half:.1f}m × {2*goal_y:.1f}m（球門線 y=±{goal_y}，邊線 x=±{grass_half}）")
     return True
 
 
@@ -282,7 +276,7 @@ def create_goal_reference_lines(
     try:
         from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
     except ImportError as e:
-        print(f"[pitch_lines] ⚠️ 無法載入 pxr: {e}")
+        print(f"[pitch_lines] cannot import pxr: {e}")
         return False
 
     scale = _get_stage_scale(stage)
@@ -322,10 +316,6 @@ def create_goal_reference_lines(
         collision_api = UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
         collision_api.CreateCollisionEnabledAttr(False)
 
-    print(
-        f"[pitch_lines] 已建立球網參考線：length={goal_line_length}m, width={goal_line_width}m, "
-        f"offsets={goal_relative_offsets}, centers={goal_centers}"
-    )
     return True
 
 
@@ -408,7 +398,7 @@ def create_pitch_lines_in_stage(
     try:
         from pxr import Gf, Sdf, UsdGeom, UsdShade
     except ImportError as e:
-        print(f"[pitch_lines] ⚠️ 無法載入 pxr，跳過標線建立: {e}")
+        print(f"[pitch_lines] cannot import pxr, skipping line creation: {e}")
         return False
 
     w = line_width  # 不隨 scale 縮放，保持正常寬度
@@ -556,6 +546,4 @@ def create_pitch_lines_in_stage(
     for cname, corn_x, corn_y, a_start, a_end in corners:
         _add_arc_segments(f"corner_arc_{cname}", corn_x, corn_y, corner_arc_radius, a_start, a_end, n_seg=8)
 
-    print(f"[pitch_lines] 已建立完整 FIFA 標線於 {parent_path}，中心 {center}，縮放 {scale} "
-          f"(場地約 {FIFA_PITCH_LENGTH*scale:.1f}m x {FIFA_PITCH_WIDTH*scale:.1f}m，線寬 {w*100:.1f}cm)")
     return True

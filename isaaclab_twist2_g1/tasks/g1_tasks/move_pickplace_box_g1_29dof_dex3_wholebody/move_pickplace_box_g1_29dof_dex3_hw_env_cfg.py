@@ -160,8 +160,6 @@ class MovePickPlaceBoxG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             env,
             selected_record_names={"box", "shelf"},
         )
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _reset_all_self(self, env):
         base_mdp.reset_scene_to_default(
@@ -169,8 +167,6 @@ class MovePickPlaceBoxG129Dex3WholebodyEnvCfg(ManagerBasedRLEnvCfg):
             torch.arange(env.num_envs, device=env.device),
         )
         applied = apply_deterministic_object_resets(self, env)
-        if applied:
-            print("[object_reset] " + ", ".join(applied))
 
     def _make_shelf_static_collision(self, env):
         try:
