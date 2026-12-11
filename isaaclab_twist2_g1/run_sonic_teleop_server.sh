@@ -5,8 +5,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}" || exit 1
+
+# This publisher does not run Isaac Sim but it does need the XRoboToolkit SDK, which
+# only the GMR environment carries. Resolve it through CONDA_BASE rather than the
+# caller's PATH; set PYTHON_BIN to point at another interpreter.
+source "${SCRIPT_DIR}/script/common/runtime_paths.sh"   # sets CONDA_BASE
 source "${SCRIPT_DIR}/script/common/launch_common.sh"
-init_sim_runtime "${SCRIPT_DIR}"
+
+PYTHON_BIN="${PYTHON_BIN:-${GMR_PYTHON:?GMR environment not found; set GMR_PYTHON or GMR_CONDA_ENV_NAME}}"
+echo "[sonic teleop] python=${PYTHON_BIN}"
+
+require_python_module "xrobotoolkit_sdk"
 
 REDIS_HOST="${REDIS_HOST:-localhost}"
 REDIS_PORT="${REDIS_PORT:-6379}"

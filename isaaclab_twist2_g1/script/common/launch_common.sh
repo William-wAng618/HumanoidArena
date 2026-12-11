@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Shared helpers for the HumanoidArena IsaacLab launch scripts.
 #
-# Every run_*.sh is a thin declarative shell over these helpers. Keeping the
-# environment setup, task/YAML resolution, robot USD selection, Redis cleanup,
-# and command execution in one place is what stops the copy-paste drift that
-# previously left the scripts disagreeing with each other.
+# Every run_*.sh is a thin declarative shell over these helpers. Environment setup,
+# task/YAML resolution, robot USD selection, Redis cleanup, and command execution
+# live here so the scripts stay consistent with each other and with runtime_paths.sh.
 
 if [[ -n "${_HUMANOIDARENA_LAUNCH_COMMON_SH:-}" ]]; then
   return 0
@@ -22,6 +21,11 @@ init_sim_runtime() {
   PYTHON_BIN="${PYTHON_BIN:-${ISAACLAB_PYTHON}}"
   export PROJECT_ROOT="${script_dir}"
   export PYTHONPATH="${script_dir}${PYTHONPATH:+:${PYTHONPATH}}"
+
+  # Every caller of this function launches the simulator, so fail here with the
+  # interpreter named rather than deep inside Isaac Lab startup. A bare `python`
+  # means the conda env was not found and PATH happened to have an unrelated one.
+  require_python_module "isaaclab" "${PYTHON_BIN}"
 }
 
 require_file() {
@@ -39,9 +43,10 @@ require_file() {
 
 require_python_module() {
   local module="$1"
-  if ! "${PYTHON_BIN}" -c "import ${module}" >/dev/null 2>&1; then
-    echo "Error: interpreter '${PYTHON_BIN}' cannot import '${module}'" >&2
-    echo "Set PYTHON_BIN or ISAACLAB_PYTHON to a usable environment." >&2
+  local interpreter="${2:-${PYTHON_BIN:-python}}"
+  if ! "${interpreter}" -c "import ${module}" >/dev/null 2>&1; then
+    echo "Error: interpreter '${interpreter}' cannot import '${module}'" >&2
+    echo "Set PYTHON_BIN, GMR_PYTHON, or ISAACLAB_PYTHON to a usable environment." >&2
     exit 1
   fi
 }
