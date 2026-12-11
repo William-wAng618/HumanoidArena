@@ -88,11 +88,13 @@ After reviewing the generated commands, follow [Environment setup](docs/04_envir
 
 HumanoidArena supports PICO/XRobotToolkit whole-body and hand tracking for TWIST2, SONIC, and MimicLite teleoperation. SONIC low-latency is currently evaluation-only. See [Teleoperation and recording](docs/01_teleoperation.md) for tracker preparation, server/runtime pairings, task configuration, and recording commands. Do not use the legacy `cd TWIST2 && bash teleop.sh` path.
 
-For replay:
+For replay, point the launcher at a recorded episode. Each script reads the task
+and env config out of the npz and infers the per-task YAML when needed:
 
 ```bash
-bash isaaclab_twist2_g1/run_replay_twist2.sh
-bash isaaclab_twist2_g1/run_replay_sonic.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_replay_twist2.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_replay_sonic.sh
+REPLAY_FILE=/path/to/episode.npz bash isaaclab_twist2_g1/run_mimic_lite_replay.sh
 ```
 
 ## Data and Models

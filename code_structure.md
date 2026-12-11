@@ -48,7 +48,7 @@ PICO 头显（第一人称视角回传）
 | 模块           | 文件路径                                                                                      |
 | -------------- | --------------------------------------------------------------------------------------------- |
 | 仿真入口       | `sim_main.py`                                                                                 |
-| 仿真启动脚本   | `run.sh`                                                                                      |
+| 仿真启动脚本   | `run_twist2.sh` / `run_sonic.sh` / `run_mimic_lite.sh`（遥操录制），`run_replay_*.sh`（回放）        |
 | 遥操作脚本     | `TWIST2/teleop.sh`                                                                            |
 | 数据采集脚本   | `TWIST2/data_record.sh`                                                                       |
 | PICO 数据转换  | `TWIST2/deploy_real/xrobot_teleop_to_robot_w_hand.py`                                        |
@@ -56,7 +56,42 @@ PICO 头显（第一人称视角回传）
 | Provider 工厂  | `action_provider/create_action_provider.py`                                                   |
 | 图像串流       | `image_server/image_server.py`                                                                |
 | 数据采集程序   | `TWIST2/deploy_real/server_data_record.py`                                                    |
-| 任务环境配置   | `tasks/g1_tasks/move_cylinder_g1_29dof_dex3_wholebody/move_cylinder_g1_29dof_dex3_hw_env_cfg.py` |
+| 任务环境配置   | `tasks/g1_tasks/move_football_single_g1_29dof_dex3_wholebody/*_hw_env_cfg.py`（同类任务结构一致）    |
+
+---
+
+## 运行时分层
+
+入口按 Isaac Lab 的加载时序分四阶段，顺序不能变：
+
+```text
+阶段 1  解析参数 + 设置 import 期环境变量（task profile、asset layout、MIMIC_LITE_ROBOT_CFG）
+阶段 2  AppLauncher 启动 Omniverse
+阶段 3  import tasks，装配 runtime
+阶段 4  运行、清理、强制退出
+```
+
+`sim_main.py` 只负责这四阶段的编排，其余逻辑在 `sim_runtime/`：
+
+| 模块 | 职责 |
+| --- | --- |
+| `sim_runtime/cli.py` | 分组参数、路由归一化、参数校验、import 前环境变量 |
+| `sim_runtime/scene_setup.py` | env_cfg 组装、相机装配、任务初始化、视口切换、回放初态恢复 |
+| `sim_runtime/io_bridges.py` | ImageServer 生命周期、DDS/Redis 桥接、统一 reset 分发 |
+| `sim_runtime/eval_video.py` | 有界队列 + 后台线程的流式 MP4 录制 |
+| `sim_runtime/runner.py` | `SimulationRunner`：装配、主循环、优雅退出 |
+
+启动脚本同样收敛到一层：
+
+| 文件 | 职责 |
+| --- | --- |
+| `script/common/runtime_paths.sh` | 解析 conda 环境名与解释器路径 |
+| `script/common/launch_common.sh` | 任务名↔YAML 查找、机器人 USD 选择、Redis 清理、命令拼装、`DRY_RUN` |
+| `compat/__init__.py` | 针对所 pin 的 IsaacLab 版本缺陷的运行时补丁 |
+
+`compat/` 目前只有一项：IsaacLab release/2.2.0 在 Isaac Sim ≥5.0 下丢掉了关节摩擦的写回，
+导致 `G129_CFG_MIMIC_LITE` 配置的 `friction` 不生效。补丁在 `create_env` 之前安装，
+并通过 introspection 判断已安装版本是否已含修复，在 2.3.0+ 上自动失效。
 
 ---
 
@@ -81,7 +116,7 @@ python sim_main.py \
 
 **如何修改仿真环境：**
 
-编辑任务配置文件 `move_cylinder_g1_29dof_dex3_hw_env_cfg.py`，可修改：
+编辑对应任务的 `*_hw_env_cfg.py`（如 `move_football_single_g1_29dof_dex3_hw_env_cfg.py`），可修改：
 
 - 机器人初始位置：`init_pos=(-3.9, -2.81811, 0.8)`
 - 物理参数：`self.sim.dt`、`self.decimation`、摩擦系数
@@ -146,7 +181,7 @@ qpos = self.retarget.retarget(smplx_data, offset_to_ground=True)
 | DDS | `_DdsImagePublisher` | Unitree SDK2 |
 | XRobot（H.264） | `_XRobotImagePublisher` | ffmpeg over TCP，回传 PICO |
 
-**XRobot 串流参数（run.sh 中配置）：**
+**XRobot 串流参数（`script/common/launch_common.sh` 的 `append_image_stream_args` 中配置）：**
 
 ```bash
 --image_transport xrobot

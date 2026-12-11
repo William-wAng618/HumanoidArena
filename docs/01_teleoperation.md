@@ -23,16 +23,25 @@ Each workflow has two processes:
 - The **runtime launcher** starts Isaac Lab, loads the task and control policy, streams camera images, and records episodes.
 - The **tracker publisher** receives XRobotToolkit data and publishes the backend-specific Redis inputs.
 
-Task, recording, image, and model settings belong to the runtime launcher, not the tracker publisher. Review the configuration block near the top of the selected runtime script before every collection:
+Task, recording, image, and model settings belong to the runtime launcher, not the tracker publisher. The launchers are:
 
-| Workflow | Runtime launcher | Configuration method |
-| --- | --- | --- |
-| TWIST2 | `isaaclab_twist2_g1/run_twist2.sh` | Edit the `User config` block. |
-| SONIC pose | `isaaclab_twist2_g1/run_sonic.sh` | Edit the `User config` block. SONIC model paths also accept environment overrides. |
-| SONIC canonical joint29 | `isaaclab_twist2_g1/run_sonic_joint29.sh` | Edit the configuration block. `ENV_CONFIG_YAML` and SONIC model paths accept environment overrides. |
-| MimicLite | `isaaclab_twist2_g1/run_mimic_lite.sh` | Edit the configuration block or override its settings with environment variables. |
+| Workflow | Runtime launcher |
+| --- | --- |
+| TWIST2 | `isaaclab_twist2_g1/run_twist2.sh` |
+| SONIC pose | `isaaclab_twist2_g1/run_sonic.sh` |
+| SONIC canonical joint29 | `isaaclab_twist2_g1/run_sonic_joint29.sh` |
+| MimicLite | `isaaclab_twist2_g1/run_mimic_lite.sh` |
 
-Check these settings in the selected runtime launcher:
+Every setting in these launchers is a `${VAR:-default}` assignment, so override it on
+the command line instead of editing the file. `DRY_RUN=1` prints the assembled
+`sim_main.py` command and exits without starting Isaac Sim, which is the quickest way
+to confirm a configuration before spending a session on it:
+
+```bash
+DRY_RUN=1 bash isaaclab_twist2_g1/run_twist2.sh
+```
+
+These are the settings worth checking before a collection:
 
 | Setting | Purpose |
 | --- | --- |
@@ -44,7 +53,16 @@ Check these settings in the selected runtime launcher:
 | `SONIC_ENCODER_PATH`, `SONIC_DECODER_PATH` | SONIC policy artifacts. |
 | `MIMIC_LITE_ONNX_PATH`, `MIMIC_LITE_YAML_PATH` | Matching MimicLite exported policy pair. |
 
-Paths written directly in a runtime script are resolved after the script enters `isaaclab_twist2_g1/`. Use paths such as `tasks/common_env_config/opendoor_sonic.yaml` and `recording_data/HSI_open_door/mimic_lite/<run_id>`, or use absolute paths. Do not prefix these relative paths with `isaaclab_twist2_g1/`.
+Relative paths are resolved after the launcher enters `isaaclab_twist2_g1/`. Use paths
+such as `tasks/common_env_config/opendoor_sonic.yaml`, or use absolute paths; do not
+prefix them with `isaaclab_twist2_g1/`.
+
+`RECORDING_SAVE_DIR` defaults to `isaaclab_twist2_g1/recording_data/<backend>`. Set it
+through the environment so each collection lands in its own directory:
+
+```bash
+RECORDING_SAVE_DIR=/data/arena/HSI_open_door/sonic/<run_id> bash isaaclab_twist2_g1/run_sonic.sh
+```
 
 The GMR tracker publisher used by TWIST2, SONIC joint29, and MimicLite supports these environment variables:
 
@@ -136,14 +154,16 @@ SONIC low-latency is currently supported for evaluation only and is not a releas
 
 ## 4. Recording Outputs
 
-Recording and runtime logs are local artifacts. They commonly live under:
+Recording and runtime logs are local artifacts, produced under:
 
 ```text
-isaaclab_twist2_g1/recording_data/
-isaaclab_twist2_g1/recording_debug_logs/
-isaaclab_twist2_g1/replay_debug_logs/
-isaaclab_twist2_g1/logs/
+isaaclab_twist2_g1/recording_data/<backend>/   episode npz plus videos/ (per RECORDING_SAVE_DIR)
+isaaclab_twist2_g1/logs/                       sim_main and replay logs
 ```
+
+Each episode is written as `<task>_<timestamp_us>.npz` next to a `videos/` directory
+holding its camera streams. The recording manager streams to a `*_temp.npz` file and
+renames it on completion, so a leftover `_temp.npz` means the write did not finish.
 
 Keep release-ready datasets in the project dataset repository or another artifact store, not in this Git repository.
 
