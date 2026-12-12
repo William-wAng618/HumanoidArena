@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime as _dt
 import os
+import zipfile as _zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -24,6 +26,16 @@ VISION_NAVI_TASK = "Isaac-Move-SmallWarehouse-VisionNavigation-G129-Dex3-Wholebo
 VISION_NAVI_ROOM_ASSET_VARIANT_ENV = "VISION_NAVI_ROOM_ASSET_VARIANT"
 VISION_NAVI_ROOM_ASSET_VARIANT_VALIDATION = "validation"
 VISION_NAVI_ROOM_ASSET_VARIANT_RECORDED_COMPAT = "recorded_compat"
+
+# These tasks ship two scene asset variants, and the newer one replaced the older
+# one on the date below. Episodes recorded against the new scene stay bit-exact on
+# the old one until the robot touches the changed geometry, so a mismatched replay
+# looks like bad data. Replay therefore has to pick the variant the episode was
+# recorded with, which the recording timestamp tells us.
+RECORDING_VARIANT_SINCE: dict[str, _dt.datetime] = {
+    OPEN_DOOR_TASK: _dt.datetime(2026, 5, 13, tzinfo=_dt.timezone.utc),
+    VISION_NAVI_TASK: _dt.datetime(2026, 4, 27, tzinfo=_dt.timezone.utc),
+}
 
 OPEN_DOOR_TASK_PROFILES: dict[str, dict[str, str]] = {
     TASK_RUNTIME_PROFILE_INFERENCE: {
@@ -167,8 +179,10 @@ def apply_task_runtime_profile(
 ) -> AppliedTaskRuntimeProfile:
     task_name = str(getattr(args_cli, "task", "") or "").strip()
     resolved_context = context or detect_runtime_context(args_cli)
-    requested_profile = str(
-        getattr(args_cli, "task_runtime_profile", TASK_RUNTIME_PROFILE_AUTO) or TASK_RUNTIME_PROFILE_AUTO
+    requested_profile = resolve_recording_aware_profile(
+        task_name,
+        getattr(args_cli, "replay_file", ""),
+        getattr(args_cli, "task_runtime_profile", TASK_RUNTIME_PROFILE_AUTO),
     )
     overrides = resolve_task_runtime_env_overrides(task_name, requested_profile, resolved_context)
     resolved_profile = resolve_task_runtime_profile(task_name, requested_profile, resolved_context)
@@ -232,3 +246,32 @@ def resolve_vision_navi_room_usd_path(
 ) -> str:
     resolved_variant = resolve_vision_navi_room_asset_variant(variant)
     return str(Path(project_root) / VISION_NAVI_ROOM_ASSET_RELATIVE_PATHS[resolved_variant])
+
+
+def read_replay_recording_timestamp_us(replay_file):
+    """Read save_timestamp_us from a replay npz without loading its arrays."""
+    if not replay_file:
+        return None
+    try:
+        import numpy as np
+
+        with _zipfile.ZipFile(str(replay_file)) as zf:
+            if "save_timestamp_us.npy" not in zf.namelist():
+                return None
+            with zf.open("save_timestamp_us.npy") as fh:
+                return int(np.load(fh, allow_pickle=True).reshape(-1)[0])
+    except Exception:
+        return None
+
+
+def resolve_recording_aware_profile(task_name, replay_file, requested_profile):
+    """Turn an auto request into the profile matching the recording's scene variant."""
+    requested = str(requested_profile or TASK_RUNTIME_PROFILE_AUTO).strip().lower()
+    since = RECORDING_VARIANT_SINCE.get(str(task_name or "").strip())
+    if requested != TASK_RUNTIME_PROFILE_AUTO or since is None:
+        return requested
+    timestamp_us = read_replay_recording_timestamp_us(replay_file)
+    if timestamp_us is None:
+        return requested
+    recorded_at = _dt.datetime.fromtimestamp(timestamp_us / 1e6, tz=_dt.timezone.utc)
+    return TASK_RUNTIME_PROFILE_INFERENCE if recorded_at >= since else requested
