@@ -2023,6 +2023,14 @@ class SonicActionProvider(ActionProvider):
             self._replay_smpl_joints = _load_array(replay_data, "human_smpl_joints")
             self._replay_smpl_pose = _load_array(replay_data, "human_smpl_pose")
             self._replay_body_quat_w = _load_array(replay_data, "human_body_quat_w")
+            self._replay_human_body_pos = _load_array(replay_data, "human_body_pos")
+            self._replay_human_joint_pos = _load_array(replay_data, "human_joint_pos")
+            self._replay_human_body_quat_w_aligned = _load_array(
+                replay_data, "human_body_quat_w_aligned"
+            )
+            self._replay_consumed_anchor_rot6d = _load_array(replay_data, "consumed_anchor_rot6d")
+            self._replay_human_raw_body_pos = _load_array(replay_data, "human_raw_body_pos")
+            self._replay_human_raw_body_quat_w = _load_array(replay_data, "human_raw_body_quat_w")
             self._replay_human_raw_smplx = _decode_json_episode_field(replay_data.get("human_raw_smplx_json"))
             self._replay_human_controller_json = _decode_json_episode_field(replay_data.get("human_controller_json"))
             self._replay_human_recording_control_json = _decode_json_episode_field(
@@ -2136,6 +2144,40 @@ class SonicActionProvider(ActionProvider):
             missing = [name for name, value in required_arrays.items() if value is None]
             if missing:
                 raise KeyError(f"[SonicActionProvider] inference_replay missing arrays: {missing}")
+
+        if self._replay_mode == "direct_replay":
+            required_human_reference = {
+                "human_body_pos": self._replay_human_body_pos,
+                "human_body_quat_w": self._replay_body_quat_w,
+                "human_joint_pos": self._replay_human_joint_pos,
+            }
+            missing = [
+                name for name, value in required_human_reference.items() if value is None
+            ]
+            if missing:
+                raise KeyError(
+                    "[SonicActionProvider] direct_replay replay npz missing human reference arrays: "
+                    f"{missing}"
+                )
+            optional_human_reference = {
+                "human_body_quat_w_aligned": self._replay_human_body_quat_w_aligned,
+                "consumed_anchor_rot6d": self._replay_consumed_anchor_rot6d,
+                "human_raw_body_pos": self._replay_human_raw_body_pos,
+                "human_raw_body_quat_w": self._replay_human_raw_body_quat_w,
+            }
+            wrong_length = [
+                name
+                for name, value in {
+                    **required_human_reference,
+                    **optional_human_reference,
+                }.items()
+                if value is not None and len(value) != self._replay_num_frames
+            ]
+            if wrong_length:
+                raise ValueError(
+                    "[SonicActionProvider] direct_replay replay npz human reference arrays "
+                    f"do not match num_frames={self._replay_num_frames}: {wrong_length}"
+                )
 
         self._replay_file = str(replay_path)
         self._replay_cursor = 0
@@ -2904,10 +2946,50 @@ class SonicActionProvider(ActionProvider):
                 self._replay_anchor_heading_align_quat_wxyz[frame_idx], dtype=np.float32
             ).reshape(-1)[:4]
 
+    def _apply_replay_human_reference(self, frame_idx: int) -> None:
+        """Restore the source recording's human reference block for a replay frame."""
+        if (
+            self._replay_human_body_pos is None
+            or self._replay_body_quat_w is None
+            or self._replay_human_joint_pos is None
+        ):
+            return
+        body_pos = np.asarray(self._replay_human_body_pos[frame_idx], dtype=np.float32).reshape(3)
+        body_quat_w = np.asarray(self._replay_body_quat_w[frame_idx], dtype=np.float32).reshape(4)
+        joint_pos = np.asarray(self._replay_human_joint_pos[frame_idx], dtype=np.float32).reshape(29)
+        raw_body_pos = (
+            np.asarray(self._replay_human_raw_body_pos[frame_idx], dtype=np.float32).reshape(3)
+            if self._replay_human_raw_body_pos is not None
+            else body_pos
+        )
+        raw_body_quat_w = (
+            np.asarray(self._replay_human_raw_body_quat_w[frame_idx], dtype=np.float32).reshape(4)
+            if self._replay_human_raw_body_quat_w is not None
+            else body_quat_w
+        )
+        self._latest_pose_payload = {
+            "body_pos": body_pos.copy(),
+            "body_quat_w": body_quat_w.copy(),
+            "joint_pos": joint_pos.copy(),
+        }
+        self._raw_pose_payload = {
+            "body_pos": raw_body_pos.copy(),
+            "body_quat_w": raw_body_quat_w.copy(),
+        }
+        if self._replay_human_body_quat_w_aligned is not None:
+            self._latest_aligned_body_quat_wxyz[:] = np.asarray(
+                self._replay_human_body_quat_w_aligned[frame_idx], dtype=np.float32
+            ).reshape(4)
+        if self._replay_consumed_anchor_rot6d is not None:
+            self._latest_consumed_anchor_rot6d[:] = np.asarray(
+                self._replay_consumed_anchor_rot6d[frame_idx], dtype=np.float32
+            ).reshape(6)
+
     def _prepare_replay_frame(self, frame_idx: int) -> np.ndarray | None:
         self._set_replay_hand_targets(frame_idx)
         self._apply_replay_raw_human_context(frame_idx)
         self._apply_replay_anchor_state(frame_idx)
+        self._apply_replay_human_reference(frame_idx)
         if self._replay_frame_indices is not None and frame_idx < len(self._replay_frame_indices):
             self._latest_frame_index = int(np.asarray(self._replay_frame_indices[frame_idx]).reshape(-1)[-1])
         else:
@@ -3747,6 +3829,19 @@ class SonicActionProvider(ActionProvider):
         canonical_action_executed = self._latest_executed_canonical_action.astype(np.float32, copy=True)
         pose_payload_raw = self._raw_pose_payload if isinstance(self._raw_pose_payload, dict) else {}
         pose_payload_consumed = self._latest_pose_payload if isinstance(self._latest_pose_payload, dict) else {}
+        if self._replay_enabled and self._replay_mode == "direct_replay":
+            missing_consumed = [
+                key for key in ("body_pos", "body_quat_w", "joint_pos")
+                if key not in pose_payload_consumed
+            ]
+            missing_raw = [
+                key for key in ("body_pos", "body_quat_w") if key not in pose_payload_raw
+            ]
+            if missing_consumed or missing_raw:
+                raise KeyError(
+                    "[SonicActionProvider] direct_replay recording has no human reference payload: "
+                    f"missing consumed={missing_consumed} raw={missing_raw}"
+                )
         raw_body_quat_w = np.asarray(
             pose_payload_raw.get("body_quat_w", np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)),
             dtype=np.float32,
