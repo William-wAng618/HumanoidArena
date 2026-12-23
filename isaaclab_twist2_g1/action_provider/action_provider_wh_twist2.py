@@ -231,6 +231,7 @@ def organize_twist2_episode_data(
     organized = {
         'schema_version': np.array("twist2_episode_v2"),
         'task': data_buffer[0]['task'],  # Task name (scalar)
+        'save_timestamp_us': np.array(timestamp_us, dtype=np.int64),
         'num_frames': num_frames,
 
         # Human data
