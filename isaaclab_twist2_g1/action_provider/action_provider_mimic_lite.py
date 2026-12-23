@@ -1259,6 +1259,18 @@ class MimicLiteActionProvider(ActionProvider):
             self._replay_hand_right = self._load_replay_array(
                 replay_data, "action_hand_action_right", "human_raw_right_hand",
             )
+            self._replay_human_raw_body_pos = self._load_replay_array(
+                replay_data, "human_raw_body_pos",
+            )
+            self._replay_human_raw_body_quat_w = self._load_replay_array(
+                replay_data, "human_raw_body_quat_w",
+            )
+            self._replay_human_raw_joint_pos = self._load_replay_array(
+                replay_data, "human_raw_joint_pos",
+            )
+            self._replay_human_raw_joint_vel = self._load_replay_array(
+                replay_data, "human_raw_joint_vel",
+            )
             self._replay_object_states = {}
             replay_object_suffixes = {
                 "_position": "position",
@@ -1290,6 +1302,32 @@ class MimicLiteActionProvider(ActionProvider):
             raise ValueError("[MimicLite] replay npz contains no usable frame arrays")
 
         self._replay_num_frames = int(candidate_arrays[0].shape[0])
+        if self._replay_mode == "direct_replay":
+            required_human_reference = {
+                "human_raw_body_pos": self._replay_human_raw_body_pos,
+                "human_raw_body_quat_w": self._replay_human_raw_body_quat_w,
+                "human_raw_joint_pos": self._replay_human_raw_joint_pos,
+            }
+            missing = [
+                name for name, value in required_human_reference.items() if value is None
+            ]
+            if missing:
+                raise KeyError(
+                    f"[MimicLite] direct_replay replay npz missing human reference arrays: {missing}"
+                )
+            wrong_length = [
+                name
+                for name, value in {
+                    **required_human_reference,
+                    "human_raw_joint_vel": self._replay_human_raw_joint_vel,
+                }.items()
+                if value is not None and len(value) != self._replay_num_frames
+            ]
+            if wrong_length:
+                raise ValueError(
+                    "[MimicLite] direct_replay replay npz human reference arrays "
+                    f"do not match num_frames={self._replay_num_frames}: {wrong_length}"
+                )
         self._replay_file = str(replay_path)
         self._replay_cursor = 0
         print(
@@ -1320,8 +1358,31 @@ class MimicLiteActionProvider(ActionProvider):
             right_hand = np.asarray(self._replay_hand_right[frame_idx], dtype=np.float32).reshape(-1)
         return left_hand, right_hand
 
+    def _apply_replay_reference_state(self, frame_idx: int) -> None:
+        """Restore the source recording's human reference pose for this frame."""
+        if (
+            self._replay_human_raw_body_pos is None
+            or self._replay_human_raw_body_quat_w is None
+            or self._replay_human_raw_joint_pos is None
+        ):
+            return
+        self._last_ref_body_pos = np.asarray(
+            self._replay_human_raw_body_pos[frame_idx], dtype=np.float32
+        ).reshape(3).copy()
+        self._last_ref_body_quat = np.asarray(
+            self._replay_human_raw_body_quat_w[frame_idx], dtype=np.float32
+        ).reshape(4).copy()
+        self._last_ref_joint_pos = np.asarray(
+            self._replay_human_raw_joint_pos[frame_idx], dtype=np.float32
+        ).reshape(29).copy()
+        if self._replay_human_raw_joint_vel is not None:
+            self._last_ref_joint_vel = np.asarray(
+                self._replay_human_raw_joint_vel[frame_idx], dtype=np.float32
+            ).reshape(29).copy()
+
     def _run_replay_policy(self, frame_idx: int) -> dict[str, np.ndarray]:
         """Return a result dict matching MimicLitePolicyRuntime.step output."""
+        self._apply_replay_reference_state(frame_idx)
         if self._replay_mode == "inference_replay":
             command = np.asarray(self._replay_commands[frame_idx], dtype=np.float32).reshape(304)
             policy = np.asarray(self._replay_policies[frame_idx], dtype=np.float32).reshape(535)
