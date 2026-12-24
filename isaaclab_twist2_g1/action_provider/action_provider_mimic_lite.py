@@ -422,12 +422,7 @@ class MimicLiteActionProvider(ActionProvider):
         self._right_hand_target = np.zeros(7, dtype=np.float32)
         self._left_hand_binary_state = False
         self._right_hand_binary_state = False
-        self._last_ref_joint_pos = self.runtime.default_joint_pos.copy()
-        self._last_ref_joint_vel = np.zeros((29,), dtype=np.float32)
-        robot = self.env.scene["robot"].data
-        root_state = robot.root_state_w[0].detach().cpu().numpy().astype(np.float32)
-        self._last_ref_body_pos = root_state[:3].copy()
-        self._last_ref_body_quat = root_state[3:7].copy()
+        self._reset_reference_state()
         self._startup_ref_joint_pos = self.runtime.default_joint_pos.copy()
         self._startup_ref_body_pos = self._last_ref_body_pos.copy()
         self._startup_ref_body_quat = self._last_ref_body_quat.copy()
@@ -972,8 +967,25 @@ class MimicLiteActionProvider(ActionProvider):
             pass
         return vision
 
+    def _reset_reference_state(self) -> None:
+        """Return the live reference to the state a fresh episode starts in.
+
+        The reference is episode state, like the runtime histories. After a reset
+        the teleop stream's idle payload has all-zero joints, which the
+        zero-joint guard in _read_reference skips, so without this reset
+        _last_ref_joint_pos keeps the last reference of the previous episode
+        (e.g. the seated pose) until the operator re-enters teleop.
+        """
+        self._last_ref_joint_pos = self.runtime.default_joint_pos.copy()
+        self._last_ref_joint_vel = np.zeros((29,), dtype=np.float32)
+        robot = self.env.scene["robot"].data
+        root_state = robot.root_state_w[0].detach().cpu().numpy().astype(np.float32)
+        self._last_ref_body_pos = root_state[:3].copy()
+        self._last_ref_body_quat = root_state[3:7].copy()
+
     def on_env_reset(self):
         self.runtime.reset()
+        self._reset_reference_state()
         self._frame_count = 0
         self._prev_ref_debug_pos = None
         self._prev_ref_debug_joint = None
@@ -1665,13 +1677,18 @@ class MimicLiteActionProvider(ActionProvider):
             if self._debug:
                 print("[MimicLite] teleop entered, reset reference history and heading alignment")
         self._last_teleop_state = teleop_state
-        if (
+        if not (
             joint_pos is not None
             and joint_pos.shape == (29,)
             and np.all(np.isfinite(joint_pos))
             and not np.allclose(joint_pos, 0.0, atol=1e-6)
         ):
-            self._last_ref_joint_pos = joint_pos.astype(np.float32, copy=True)
+            # The teleop idle payload has all-zero joints: that is "no reference",
+            # not a reference with zero joints. Leave the seeded reference whole;
+            # applying the body pose of such a payload while keeping the old joints
+            # is what rotated the heading right after a reset.
+            return left_hand, right_hand, timestamp_ns
+        self._last_ref_joint_pos = joint_pos.astype(np.float32, copy=True)
         if joint_vel is not None and joint_vel.shape == (29,) and np.all(np.isfinite(joint_vel)):
             self._last_ref_joint_vel = joint_vel.astype(np.float32, copy=True)
         if full_qpos is not None and full_qpos.shape[0] >= 7 and np.all(np.isfinite(full_qpos[:7])):
