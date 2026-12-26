@@ -8,7 +8,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from image_server.shared_memory_utils import DEFAULT_SHM_NAME, SHM_NAME_ENV_VAR, resolve_shm_name
-from tools.data_tools.rerecord_parallel_utils import (
+from tools.data_tools.rerecord.worker import (
     append_text_log,
     build_worker_runtime_config,
     chunk_round_robin,

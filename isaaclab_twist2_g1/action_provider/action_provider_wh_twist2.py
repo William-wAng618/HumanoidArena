@@ -21,6 +21,21 @@ import copy
 import numpy as np
 from pathlib import Path
 from action_provider.lerobot_vla_http_client import LeRobotVLAHttpClient
+from action_provider.recording_common import (
+    AsyncEpisodeRecorder,
+    extract_controller_binary_signals as _extract_controller_binary_signals,
+)
+from action_provider.rerecord_core import (
+    collect_multicam_vision_state,
+    load_replay_array,
+    load_replay_object_states,
+    log_replay_joint_position_error,
+    log_replay_object_state_error,
+    populate_common_episode_fields,
+    reward_scalar as _reward_scalar,
+    reward_success_flag as _reward_success_flag,
+    store_camera_streams,
+)
 from action_provider.vision_video import write_rgb_video_mp4
 from action_provider.vla_robot_current_local_runtime_v3 import (
     VLA_ROBOT_CURRENT_LOCAL_V3_ACTION_DIM,
@@ -43,59 +58,8 @@ from common_env_objects import (
     resolve_env_object_scene_key,
 )
 from pico_server.data_utils.params import DEFAULT_HAND_POSE
-from tools.get_reward import get_step_reward_value
 
 project_root = os.environ.get("PROJECT_ROOT")
-
-
-def _extract_controller_binary_signals(controller_data: dict | None) -> dict[str, bool]:
-    def _get_side_data(side_name: str) -> dict:
-        if not isinstance(controller_data, dict):
-            return {}
-        side_data = controller_data.get(side_name, {})
-        if not isinstance(side_data, dict):
-            return {}
-        return side_data
-
-    def _get_grip_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "grip_binary" in side_data:
-            return bool(side_data.get("grip_binary"))
-        try:
-            if float(side_data.get("index_trig", 0.0)) > 0.5:
-                return True
-            if float(side_data.get("grip", 0.0)) > 0.5:
-                return False
-        except Exception:
-            pass
-        return False
-
-    def _get_close_trigger_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "close_trigger_binary" in side_data:
-            return bool(side_data.get("close_trigger_binary"))
-        try:
-            return bool(float(side_data.get("index_trig", 0.0)) > 0.5)
-        except Exception:
-            return False
-
-    def _get_open_trigger_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "open_trigger_binary" in side_data:
-            return bool(side_data.get("open_trigger_binary"))
-        try:
-            return bool(float(side_data.get("grip", 0.0)) > 0.5)
-        except Exception:
-            return False
-
-    return {
-        "left_grip_binary": _get_grip_binary("LeftController"),
-        "right_grip_binary": _get_grip_binary("RightController"),
-        "left_close_trigger_binary": _get_close_trigger_binary("LeftController"),
-        "right_close_trigger_binary": _get_close_trigger_binary("RightController"),
-        "left_open_trigger_binary": _get_open_trigger_binary("LeftController"),
-        "right_open_trigger_binary": _get_open_trigger_binary("RightController"),
-    }
 
 
 def _decode_npz_scalar(value):
@@ -122,25 +86,6 @@ def _decode_json_list_field(value) -> list:
     raise TypeError(f"Unsupported JSON list payload type: {type(decoded)}")
 
 
-def _reward_scalar(env) -> float:
-    try:
-        reward = get_step_reward_value(env)
-        if isinstance(reward, torch.Tensor):
-            if reward.numel() == 0:
-                return 0.0
-            return float(reward.detach().reshape(-1)[0].item())
-        return float(reward)
-    except Exception:
-        return 0.0
-
-
-def _reward_success_flag(reward: float, tol: float = 1e-6) -> bool:
-    try:
-        return float(reward) > float(tol)
-    except Exception:
-        return False
-
-
 def _build_replay_controller_data(controller_binary: dict[str, bool]) -> dict[str, dict[str, float | bool]]:
     left_close = bool(controller_binary.get("left_close_trigger_binary", False))
     right_close = bool(controller_binary.get("right_close_trigger_binary", False))
@@ -162,42 +107,6 @@ def _build_replay_controller_data(controller_binary: dict[str, bool]) -> dict[st
             "grip": 1.0 if right_open else 0.0,
         },
     }
-
-
-def _store_optional_camera_stream(
-    organized: dict,
-    *,
-    save_dir: str,
-    task_name: str,
-    timestamp_us: int,
-    fps: float,
-    frames: list[np.ndarray],
-    depth_frames: list[np.ndarray],
-    frame_indices: list[int],
-    rgb_key: str,
-    depth_key: str,
-    indices_key: str,
-    video_path_key: str,
-    video_fps_key: str,
-    video_num_frames_key: str,
-    video_suffix: str,
-) -> bool:
-    if not frames:
-        return False
-    video_basename = f"{task_name}_{timestamp_us}_{video_suffix}.mp4"
-    video_relpath = os.path.join("videos", video_basename)
-    video_abspath = os.path.join(save_dir, video_relpath)
-    written = write_rgb_video_mp4(frames, video_abspath, fps=fps)
-    organized[video_path_key] = np.array(video_relpath)
-    organized[video_fps_key] = np.array(fps, dtype=np.float32)
-    organized[video_num_frames_key] = np.array(written, dtype=np.int32)
-    organized[indices_key] = np.array(frame_indices, dtype=np.int32)
-    if depth_frames:
-        organized[depth_key] = np.asarray(depth_frames, dtype=np.float16)
-    return True
-
-
-from action_provider.recording_common import AsyncEpisodeRecorder
 
 
 def organize_twist2_episode_data(
@@ -277,22 +186,12 @@ def organize_twist2_episode_data(
         'system_timestamp': np.zeros(num_frames, dtype=np.float64),
     }
     episode_init_meta = first_frame.get("episode_init_meta", {})
-    if isinstance(episode_init_meta, dict):
-        seed_value = episode_init_meta.get("object_seed")
-        if seed_value is not None:
-            organized["episode_object_seed"] = np.array(int(seed_value), dtype=np.int64)
-        seed_source = episode_init_meta.get("object_seed_source")
-        if seed_source:
-            organized["episode_object_seed_source"] = np.array(str(seed_source))
-    rerecord_final_reward = last_frame.get("rerecord_final_reward")
-    if rerecord_final_reward is not None:
-        organized["rerecord_final_reward"] = np.array(float(rerecord_final_reward), dtype=np.float32)
-    rerecord_max_reward = last_frame.get("rerecord_max_reward")
-    if rerecord_max_reward is not None:
-        organized["rerecord_max_reward"] = np.array(float(rerecord_max_reward), dtype=np.float32)
-    rerecord_any_success = last_frame.get("rerecord_any_success")
-    if rerecord_any_success is not None:
-        organized["rerecord_any_success"] = np.array(bool(rerecord_any_success), dtype=np.bool_)
+    populate_common_episode_fields(
+        organized,
+        data_buffer,
+        seed=episode_init_meta.get("object_seed") if isinstance(episode_init_meta, dict) else None,
+        seed_source=episode_init_meta.get("object_seed_source") if isinstance(episode_init_meta, dict) else None,
+    )
 
     first_robot = first_frame.get('robot', {})
     first_torque = first_robot.get('applied_torque_before_decimation')
@@ -312,16 +211,6 @@ def organize_twist2_episode_data(
     # Lists for variable-size data
     human_smplx_list = []
     human_info_list = []
-    vision_indices = list(range(num_frames))
-    front_rgb_list = []
-    front_depth_list = []
-    front_frame_indices = []
-    left_wrist_rgb_list = []
-    left_wrist_depth_list = []
-    left_wrist_frame_indices = []
-    right_wrist_rgb_list = []
-    right_wrist_depth_list = []
-    right_wrist_frame_indices = []
 
     # Fill arrays frame by frame
     for i, frame_data in enumerate(data_buffer):
@@ -374,34 +263,6 @@ def organize_twist2_episode_data(
             if contact_forces is not None:
                 organized['robot_body_net_contact_forces'][i] = contact_forces
 
-        # Vision data (only store selected frames)
-        if i in vision_indices:
-            vision = frame_data['robot']['vision']
-
-            rgb = vision.get('rgb')
-            depth = vision.get('depth')
-            if rgb is not None:
-                front_rgb_list.append(rgb)
-                front_frame_indices.append(i)
-            if depth is not None:
-                front_depth_list.append(depth)
-
-            left_rgb = vision.get('left_wrist_rgb')
-            left_depth = vision.get('left_wrist_depth')
-            if left_rgb is not None:
-                left_wrist_rgb_list.append(left_rgb)
-                left_wrist_frame_indices.append(i)
-            if left_depth is not None:
-                left_wrist_depth_list.append(left_depth)
-
-            right_rgb = vision.get('right_wrist_rgb')
-            right_depth = vision.get('right_wrist_depth')
-            if right_rgb is not None:
-                right_wrist_rgb_list.append(right_rgb)
-                right_wrist_frame_indices.append(i)
-            if right_depth is not None:
-                right_wrist_depth_list.append(right_depth)
-
         # System data
         organized['system_control_frequency'][i] = frame_data['system']['control_frequency']
         organized['system_decimation'][i] = frame_data['system']['decimation']
@@ -415,62 +276,18 @@ def organize_twist2_episode_data(
     add_episode_init_env_object_fields(organized, first_frame.get("episode_init_env"))
 
     # Add vision data
-    if front_rgb_list:
-        fps = float(np.clip(np.nanmedian(organized["system_control_frequency"]), 1.0, 240.0))
-        organized['vision_storage_format'] = np.array("video_v1")
-        _store_optional_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name,
-            timestamp_us=timestamp_us,
-            fps=fps,
-            frames=front_rgb_list,
-            depth_frames=front_depth_list,
-            frame_indices=front_frame_indices,
-            rgb_key='vision_rgb',
-            depth_key='vision_depth',
-            indices_key='vision_frame_indices',
-            video_path_key='vision_rgb_video_path',
-            video_fps_key='vision_rgb_video_fps',
-            video_num_frames_key='vision_rgb_video_num_frames',
-            video_suffix='front_rgb',
-        )
-        if _store_optional_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name,
-            timestamp_us=timestamp_us,
-            fps=fps,
-            frames=left_wrist_rgb_list,
-            depth_frames=left_wrist_depth_list,
-            frame_indices=left_wrist_frame_indices,
-            rgb_key='vision_left_wrist_rgb',
-            depth_key='vision_left_wrist_depth',
-            indices_key='vision_left_wrist_frame_indices',
-            video_path_key='vision_left_wrist_rgb_video_path',
-            video_fps_key='vision_left_wrist_rgb_video_fps',
-            video_num_frames_key='vision_left_wrist_rgb_video_num_frames',
-            video_suffix='left_wrist_rgb',
-        ):
-            organized['schema_version'] = np.array("twist2_episode_v3_multicam")
-        if _store_optional_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name,
-            timestamp_us=timestamp_us,
-            fps=fps,
-            frames=right_wrist_rgb_list,
-            depth_frames=right_wrist_depth_list,
-            frame_indices=right_wrist_frame_indices,
-            rgb_key='vision_right_wrist_rgb',
-            depth_key='vision_right_wrist_depth',
-            indices_key='vision_right_wrist_frame_indices',
-            video_path_key='vision_right_wrist_rgb_video_path',
-            video_fps_key='vision_right_wrist_rgb_video_fps',
-            video_num_frames_key='vision_right_wrist_rgb_video_num_frames',
-            video_suffix='right_wrist_rgb',
-        ):
-            organized['schema_version'] = np.array("twist2_episode_v3_multicam")
+    fps = float(np.clip(np.nanmedian(organized["system_control_frequency"]), 1.0, 240.0))
+    store_camera_streams(
+        organized,
+        data_buffer,
+        vision_getter=lambda frame: frame.get('robot', {}).get('vision'),
+        timestamp_us=timestamp_us,
+        save_dir=save_dir,
+        task_name=task_name,
+        fps=fps,
+        video_writer=write_rgb_video_mp4,
+        multicam_schema="twist2_episode_v3_multicam",
+    )
 
     return organized
 
@@ -705,6 +522,10 @@ class TWIST2ActionProvider(ActionProvider):
         self._replay_completion_requested = False
         self._replay_reward_max = None
         self._replay_any_success = False
+        self._record_world_camera = bool(
+            getattr(args_cli, "enable_world_camera", False)
+            or getattr(args_cli, "enable_perspective_camera", False)
+        )
         self._episode_init_env_state = self._collect_env_state()
 
         if self._replay_enabled:
@@ -1448,12 +1269,7 @@ class TWIST2ActionProvider(ActionProvider):
         return False
 
     def _load_replay_array(self, replay_data, *keys, required=False):
-        for key in keys:
-            if key in replay_data:
-                return np.asarray(replay_data[key]).copy()
-        if required:
-            raise KeyError(f"[{self.name}] replay npz missing keys: {keys}")
-        return None
+        return load_replay_array(replay_data, *keys, required=required, error_prefix=f"[{self.name}]")
 
     def _setup_local_replay(self):
         replay_path = Path(self._replay_file).expanduser().resolve()
@@ -1535,22 +1351,15 @@ class TWIST2ActionProvider(ActionProvider):
             self._replay_pico_right_open_trigger_binary = self._load_replay_array(
                 replay_data, "pico_right_open_trigger_binary"
             )
-            self._replay_object_states = {}
-            replay_object_suffixes = {
-                "_position": "position",
-                "_linear_velocity": "linear_velocity",
-                "_angular_velocity": "angular_velocity",
-            }
-            for key in replay_data.files:
-                if not key.startswith("env_obj_"):
-                    continue
-                for suffix, field_name in replay_object_suffixes.items():
-                    if key.endswith(suffix):
-                        object_name = key[len("env_obj_") : -len(suffix)]
-                        self._replay_object_states.setdefault(object_name, {})[field_name] = np.asarray(
-                            replay_data[key]
-                        ).copy()
-                        break
+            self._replay_object_states = load_replay_object_states(
+                replay_data,
+                prefix="env_obj_",
+                suffixes={
+                    "_position": "position",
+                    "_linear_velocity": "linear_velocity",
+                    "_angular_velocity": "angular_velocity",
+                },
+            )
 
         candidate_arrays = [
             self._replay_data_qpos,
@@ -1573,8 +1382,6 @@ class TWIST2ActionProvider(ActionProvider):
             or len(self._replay_recorded_joint_pos) == 0
         ):
             return
-        compare_idx = min(frame_idx + 1, len(self._replay_recorded_joint_pos) - 1)
-        recorded = np.asarray(self._replay_recorded_joint_pos[compare_idx], dtype=np.float32).reshape(-1)
         current = (
             self.env.scene["robot"].data.joint_pos[0, self._twist2_action_idx_t]
             .detach()
@@ -1583,96 +1390,36 @@ class TWIST2ActionProvider(ActionProvider):
             .astype(np.float32)
             .reshape(-1)
         )
-        dims = min(current.shape[0], recorded.shape[0])
-        if dims <= 0:
-            return
-        err = np.abs(current[:dims] - recorded[:dims])
-        mae = float(err.mean())
-        max_err = float(err.max())
-        self._replay_joint_mae_sum += mae
-        self._replay_joint_mae_count += 1
-        running_mae = self._replay_joint_mae_sum / max(1, self._replay_joint_mae_count)
-        if frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0:
-            print(
-                f"[{self.name}] Replay joint err: frame={frame_idx} "
-                f"compare_to_recorded_frame={compare_idx} "
-                f"mae={mae:.6f} rad max={max_err:.6f} rad "
-                f"running_mae={running_mae:.6f} rad"
-            )
+        self._replay_joint_mae_sum, self._replay_joint_mae_count = log_replay_joint_position_error(
+            current,
+            self._replay_recorded_joint_pos,
+            frame_idx,
+            mae_sum=self._replay_joint_mae_sum,
+            mae_count=self._replay_joint_mae_count,
+            provider_label=self.name,
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def _resolve_replay_object_scene_key(self, object_name: str) -> str | None:
         return resolve_env_object_scene_key(self.env, self.env.cfg, object_name)
 
     def _get_current_replay_object_state(self, object_name: str) -> dict | None:
-        scene_key = self._resolve_replay_object_scene_key(object_name)
-        if scene_key is None:
-            return None
-        try:
-            obj = self.env.scene[scene_key]
-            root_state = obj.data.root_state_w
-            return {
-                "position": root_state[0, 0:3].detach().cpu().numpy().astype(np.float32),
-                "linear_velocity": root_state[0, 7:10].detach().cpu().numpy().astype(np.float32),
-                "angular_velocity": root_state[0, 10:13].detach().cpu().numpy().astype(np.float32),
-            }
-        except Exception:
-            return None
+        from action_provider.rerecord_core import get_current_replay_object_state
+
+        return get_current_replay_object_state(self.env, object_name, include_orientation=False)
 
     def _log_replay_object_state_error(self, frame_idx: int) -> None:
         if not self._replay_enabled or not self._replay_object_states:
             return
-        if not (frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0):
-            return
-
-        field_units = {
-            "position": "m",
-            "linear_velocity": "m/s",
-            "angular_velocity": "rad/s",
-        }
-        field_labels = {
-            "position": "pos",
-            "linear_velocity": "lin_vel",
-            "angular_velocity": "ang_vel",
-        }
-
-        for object_name, recorded_fields in self._replay_object_states.items():
-            current_state = self._get_current_replay_object_state(object_name)
-            if current_state is None:
-                continue
-
-            parts = []
-            object_compare_idx = None
-            for field_name in ("position", "linear_velocity", "angular_velocity"):
-                recorded_series = recorded_fields.get(field_name)
-                if recorded_series is None or len(recorded_series) == 0:
-                    continue
-                compare_idx = min(frame_idx + 1, len(recorded_series) - 1)
-                object_compare_idx = compare_idx
-                recorded = np.asarray(recorded_series[compare_idx], dtype=np.float32).reshape(-1)
-                current = np.asarray(current_state[field_name], dtype=np.float32).reshape(-1)
-                dims = min(current.shape[0], recorded.shape[0])
-                if dims <= 0:
-                    continue
-                err = np.abs(current[:dims] - recorded[:dims])
-                mae = float(err.mean())
-                max_err = float(err.max())
-                stat_key = (object_name, field_name)
-                self._replay_object_err_sums[stat_key] = self._replay_object_err_sums.get(stat_key, 0.0) + mae
-                self._replay_object_err_counts[stat_key] = self._replay_object_err_counts.get(stat_key, 0) + 1
-                running_mae = self._replay_object_err_sums[stat_key] / self._replay_object_err_counts[stat_key]
-                unit = field_units[field_name]
-                parts.append(
-                    f"{field_labels[field_name]}_mae={mae:.6f} {unit} "
-                    f"max={max_err:.6f} {unit} running={running_mae:.6f} {unit}"
-                )
-
-            if parts:
-                print(
-                    f"[{self.name}] Replay env err: frame={frame_idx} "
-                    f"compare_to_recorded_frame={object_compare_idx if object_compare_idx is not None else frame_idx} "
-                    f"object={object_name} "
-                    + " ".join(parts)
-                )
+        log_replay_object_state_error(
+            self.env,
+            self._replay_object_states,
+            frame_idx,
+            err_sums=self._replay_object_err_sums,
+            err_counts=self._replay_object_err_counts,
+            provider_label=self.name,
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def _collect_env_state(self) -> dict:
         return collect_recordable_env_object_states(self.env, self.env.cfg)
@@ -2977,75 +2724,14 @@ class TWIST2ActionProvider(ActionProvider):
         }
 
         # Vision data (from previous control cycle's last rendered frame)
-        vision_data = {}
-        try:
-            if "front_camera" in self.env.scene.keys():
-                camera = self.env.scene["front_camera"]
-
-                # RGB image
-                if "rgb" in camera.data.output:
-                    rgb_tensor = camera.data.output["rgb"][0]  # [H, W, 3]
-                    rgb_array = rgb_tensor.cpu().numpy()
-
-                    # Store original image for saving (without overlay)
-                    vision_data["rgb"] = rgb_array.copy()
-
-                    # Create a copy with recording status overlay for Redis display
-                    vision_data["rgb_display"] = self._add_recording_status_overlay(rgb_array.copy())
-                else:
-                    vision_data["rgb"] = None
-                    vision_data["rgb_display"] = None
-                    print(f"[{self.name}] Warning: RGB data not available in front_camera")
-
-                # Depth image
-                if "distance_to_image_plane" in camera.data.output:
-                    depth_tensor = camera.data.output["distance_to_image_plane"][0]  # [H, W]
-                    vision_data["depth"] = depth_tensor.cpu().numpy()
-                else:
-                    vision_data["depth"] = None
-                    print(f"[{self.name}] Warning: Depth data not available in front_camera")
-            else:
-                vision_data["rgb"] = None
-                vision_data["rgb_display"] = None
-                vision_data["depth"] = None
-                print(f"[{self.name}] Warning: front_camera not found in scene")
-
-            if "left_wrist_camera" in self.env.scene.keys():
-                left_camera = self.env.scene["left_wrist_camera"]
-                if "rgb" in left_camera.data.output:
-                    vision_data["left_wrist_rgb"] = left_camera.data.output["rgb"][0].cpu().numpy().copy()
-                else:
-                    vision_data["left_wrist_rgb"] = None
-                if "distance_to_image_plane" in left_camera.data.output:
-                    vision_data["left_wrist_depth"] = left_camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-                else:
-                    vision_data["left_wrist_depth"] = None
-            else:
-                vision_data["left_wrist_rgb"] = None
-                vision_data["left_wrist_depth"] = None
-
-            if "right_wrist_camera" in self.env.scene.keys():
-                right_camera = self.env.scene["right_wrist_camera"]
-                if "rgb" in right_camera.data.output:
-                    vision_data["right_wrist_rgb"] = right_camera.data.output["rgb"][0].cpu().numpy().copy()
-                else:
-                    vision_data["right_wrist_rgb"] = None
-                if "distance_to_image_plane" in right_camera.data.output:
-                    vision_data["right_wrist_depth"] = right_camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-                else:
-                    vision_data["right_wrist_depth"] = None
-            else:
-                vision_data["right_wrist_rgb"] = None
-                vision_data["right_wrist_depth"] = None
-        except Exception as e:
-            print(f"[{self.name}] Failed to get camera data: {e}")
-            vision_data["rgb"] = None
+        vision_data = collect_multicam_vision_state(
+            self.env,
+            include_world=bool(getattr(self, "_record_world_camera", False)),
+        )
+        if vision_data.get("rgb") is not None:
+            vision_data["rgb_display"] = self._add_recording_status_overlay(vision_data["rgb"].copy())
+        else:
             vision_data["rgb_display"] = None
-            vision_data["depth"] = None
-            vision_data["left_wrist_rgb"] = None
-            vision_data["left_wrist_depth"] = None
-            vision_data["right_wrist_rgb"] = None
-            vision_data["right_wrist_depth"] = None
 
         robot_data["vision"] = vision_data
 

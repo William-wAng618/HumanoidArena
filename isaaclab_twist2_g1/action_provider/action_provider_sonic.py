@@ -48,7 +48,23 @@ from scipy.spatial.transform import Rotation as R
 
 from action_provider.action_base import ActionProvider, ReplayComplete
 from action_provider.lerobot_vla_http_client import LeRobotVLAHttpClient
-from action_provider.recording_common import AsyncEpisodeRecorder
+from action_provider.recording_common import (
+    AsyncEpisodeRecorder,
+    extract_controller_binary_signals as _extract_controller_binary_signals,
+)
+from action_provider.rerecord_core import (
+    SourceFieldPassthrough,
+    collect_multicam_vision_state,
+    load_replay_array,
+    load_replay_object_states,
+    log_replay_initial_object_state_error,
+    log_replay_joint_position_error,
+    log_replay_object_state_error,
+    populate_common_episode_fields,
+    reward_scalar as _reward_scalar,
+    reward_success_flag as _reward_success_flag,
+    store_camera_streams,
+)
 from action_provider.vision_video import write_rgb_video_mp4
 from action_provider.reset_control import (
     GMR_BODY_POS_KEY,
@@ -81,7 +97,56 @@ from common_env_objects import (
     resolve_env_object_scene_key,
 )
 from pico_server.data_utils.params import DEFAULT_HAND_POSE
-from tools.get_reward import get_step_reward_value
+
+SONIC_DIRECT_REPLAY_PASSTHROUGH_KEYS: tuple[str, ...] = (
+    "human_smpl_joints",
+    "human_smpl_pose",
+    "human_vr_position",
+    "human_vr_orientation",
+    "encoder_input",
+    "encoder_smpl_joint_window",
+    "encoder_anchor_window",
+    "encoder_wrist_window",
+    "encoder_motion_joint_pos_hist",
+    "encoder_motion_joint_vel_hist",
+    "encoder_motion_root_z_hist",
+    "encoder_motion_anchor_rot6d_hist",
+    "encoder_robot_joint_pos_hist",
+    "encoder_robot_joint_vel_hist",
+    "encoder_latent",
+    "decoder_obs",
+    "decoder_ang_vel_hist",
+    "decoder_gravity_dir_hist",
+    "decoder_last_action_hist",
+    "decoder_raw_action",
+    "decoder_target_action",
+    "vla_action",
+    "vla_action_raw",
+    "vla_action_executed",
+    "vla_action_executed_raw",
+    "vla_action_body_token",
+    "vla_action_left_hand",
+    "vla_action_right_hand",
+    "raw_frame_index",
+    "timestamp_monotonic",
+    "timestamp_realtime",
+    "raw_timestamp_monotonic",
+    "raw_timestamp_realtime",
+    "consumed_timestamp_monotonic",
+    "consumed_timestamp_realtime",
+    "consumed_new_this_step",
+    "consumed_control_step",
+    "executed_source_frame_index",
+    "executed_source_timestamp_realtime",
+    "executed_source_timestamp_monotonic",
+    "executed_source_control_step",
+)
+
+SONIC_PASSTHROUGH_ALIASES: dict[str, tuple[str, ...]] = {
+    "decoder_target_action": ("final_body_action_29dof_pre_delay",),
+    "timestamp_monotonic": ("consumed_timestamp_monotonic",),
+    "timestamp_realtime": ("consumed_timestamp_realtime",),
+}
 
 # Isaac Sim imports for RTF monitoring
 try:
@@ -1026,75 +1091,6 @@ def _decode_json_episode_field(value: Any) -> list[Any]:
     raise TypeError(f"Unsupported episode JSON field type: {type(value)}")
 
 
-def _reward_scalar(env) -> float:
-    try:
-        reward = get_step_reward_value(env)
-        if isinstance(reward, torch.Tensor):
-            if reward.numel() == 0:
-                return 0.0
-            return float(reward.detach().reshape(-1)[0].item())
-        return float(reward)
-    except Exception:
-        return 0.0
-
-
-def _reward_success_flag(reward: float, tol: float = 1e-6) -> bool:
-    try:
-        return float(reward) > float(tol)
-    except Exception:
-        return False
-
-
-def _extract_controller_binary_signals(controller_data: dict | None) -> dict[str, bool]:
-    def _get_side_data(side_name: str) -> dict:
-        if not isinstance(controller_data, dict):
-            return {}
-        side_data = controller_data.get(side_name, {})
-        if not isinstance(side_data, dict):
-            return {}
-        return side_data
-
-    def _get_grip_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "grip_binary" in side_data:
-            return bool(side_data.get("grip_binary"))
-        try:
-            if float(side_data.get("index_trig", 0.0)) > 0.5:
-                return True
-            if float(side_data.get("grip", 0.0)) > 0.5:
-                return False
-        except Exception:
-            pass
-        return False
-
-    def _get_close_trigger_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "close_trigger_binary" in side_data:
-            return bool(side_data.get("close_trigger_binary"))
-        try:
-            return bool(float(side_data.get("index_trig", 0.0)) > 0.5)
-        except Exception:
-            return False
-
-    def _get_open_trigger_binary(side_name: str) -> bool:
-        side_data = _get_side_data(side_name)
-        if "open_trigger_binary" in side_data:
-            return bool(side_data.get("open_trigger_binary"))
-        try:
-            return bool(float(side_data.get("grip", 0.0)) > 0.5)
-        except Exception:
-            return False
-
-    return {
-        "left_grip_binary": _get_grip_binary("LeftController"),
-        "right_grip_binary": _get_grip_binary("RightController"),
-        "left_close_trigger_binary": _get_close_trigger_binary("LeftController"),
-        "right_close_trigger_binary": _get_close_trigger_binary("RightController"),
-        "left_open_trigger_binary": _get_open_trigger_binary("LeftController"),
-        "right_open_trigger_binary": _get_open_trigger_binary("RightController"),
-    }
-
-
 def _default_vla_action() -> np.ndarray:
     action = np.zeros((SONIC_VLA_ACTION_DIM,), dtype=np.float32)
     action[3:9] = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
@@ -1123,42 +1119,6 @@ def _apply_heading_align_to_vla_action(
     rotated_xy_delta = rot_mat @ xy_delta
     out[0:2] = rotated_xy_delta[:2]
     return out.astype(np.float32)
-
-
-def _store_sonic_camera_stream(
-    organized: dict[str, Any],
-    *,
-    save_dir: str | None,
-    task_name: str,
-    timestamp_us: int,
-    fps: float,
-    frames: list[np.ndarray],
-    depth_frames: list[np.ndarray],
-    frame_indices: list[int],
-    indices_key: str,
-    video_path_key: str,
-    video_fps_key: str,
-    video_num_frames_key: str,
-    depth_key: str,
-    raw_rgb_key: str,
-    video_suffix: str,
-) -> bool:
-    if not frames:
-        return False
-    organized[indices_key] = np.array(frame_indices, dtype=np.int32)
-    organized[video_fps_key] = np.array(fps, dtype=np.float32)
-    if save_dir:
-        basename = f"{task_name}_{timestamp_us}_{video_suffix}.mp4"
-        video_relpath = os.path.join("videos", basename)
-        video_abspath = os.path.join(save_dir, video_relpath)
-        written = write_rgb_video_mp4(frames, video_abspath, fps=fps)
-        organized[video_path_key] = np.array(video_relpath)
-        organized[video_num_frames_key] = np.array(written, dtype=np.int32)
-    else:
-        organized[raw_rgb_key] = np.array(frames, dtype=np.uint8)
-    if depth_frames:
-        organized[depth_key] = np.asarray(depth_frames, dtype=np.float16)
-    return True
 
 
 def _organize_sonic_episode(
@@ -1347,142 +1307,26 @@ def _organize_sonic_episode(
             _json_string([frame["human_raw"]["recording_control"] for frame in data_buffer])
         ),
     }
-    object_seed = meta.get("episode_object_seed")
-    if object_seed is not None:
-        organized["episode_object_seed"] = np.array(int(object_seed), dtype=np.int64)
-    object_seed_source = meta.get("episode_object_seed_source")
-    if object_seed_source:
-        organized["episode_object_seed_source"] = np.array(str(object_seed_source))
-    rerecord_final_reward = last.get("rerecord_final_reward")
-    if rerecord_final_reward is not None:
-        organized["rerecord_final_reward"] = np.array(float(rerecord_final_reward), dtype=np.float32)
-    rerecord_max_reward = last.get("rerecord_max_reward")
-    if rerecord_max_reward is not None:
-        organized["rerecord_max_reward"] = np.array(float(rerecord_max_reward), dtype=np.float32)
-    rerecord_any_success = last.get("rerecord_any_success")
-    if rerecord_any_success is not None:
-        organized["rerecord_any_success"] = np.array(bool(rerecord_any_success), dtype=np.bool_)
+    populate_common_episode_fields(
+        organized,
+        data_buffer,
+        seed=meta.get("episode_object_seed"),
+        seed_source=meta.get("episode_object_seed_source"),
+    )
 
-    front_rgb_frames = []
-    front_depth_frames = []
-    front_vision_indices = []
-    world_rgb_frames = []
-    world_depth_frames = []
-    world_vision_indices = []
-    left_wrist_rgb_frames = []
-    left_wrist_depth_frames = []
-    left_wrist_indices = []
-    right_wrist_rgb_frames = []
-    right_wrist_depth_frames = []
-    right_wrist_indices = []
-    for idx, frame in enumerate(data_buffer):
-        vision = frame["env"]["vision"]
-        rgb = vision.get("rgb")
-        depth = vision.get("depth")
-        if rgb is not None:
-            front_rgb_frames.append(rgb)
-            front_vision_indices.append(idx)
-        if depth is not None:
-            front_depth_frames.append(depth)
-
-        world_rgb = vision.get("world_rgb")
-        world_depth = vision.get("world_depth")
-        if world_rgb is not None:
-            world_rgb_frames.append(world_rgb)
-            world_vision_indices.append(idx)
-        if world_depth is not None:
-            world_depth_frames.append(world_depth)
-
-        left_rgb = vision.get("left_wrist_rgb")
-        left_depth = vision.get("left_wrist_depth")
-        if left_rgb is not None:
-            left_wrist_rgb_frames.append(left_rgb)
-            left_wrist_indices.append(idx)
-        if left_depth is not None:
-            left_wrist_depth_frames.append(left_depth)
-
-        right_rgb = vision.get("right_wrist_rgb")
-        right_depth = vision.get("right_wrist_depth")
-        if right_rgb is not None:
-            right_wrist_rgb_frames.append(right_rgb)
-            right_wrist_indices.append(idx)
-        if right_depth is not None:
-            right_wrist_depth_frames.append(right_depth)
-    if front_rgb_frames or world_rgb_frames or left_wrist_rgb_frames or right_wrist_rgb_frames:
-        organized["vision_storage_format"] = np.array("video_v1")
-        control_dt = float(meta.get("control_dt", 0.0) or 0.0)
-        video_fps = float(1.0 / control_dt) if control_dt > 1e-6 else 30.0
-        _store_sonic_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=front_rgb_frames,
-            depth_frames=front_depth_frames,
-            frame_indices=front_vision_indices,
-            indices_key="vision_frame_indices",
-            video_path_key="vision_rgb_video_path",
-            video_fps_key="vision_rgb_video_fps",
-            video_num_frames_key="vision_rgb_video_num_frames",
-            depth_key="vision_depth",
-            raw_rgb_key="vision_rgb",
-            video_suffix="front_rgb",
-        )
-        if _store_sonic_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=world_rgb_frames,
-            depth_frames=world_depth_frames,
-            frame_indices=world_vision_indices,
-            indices_key="vision_world_frame_indices",
-            video_path_key="vision_world_rgb_video_path",
-            video_fps_key="vision_world_rgb_video_fps",
-            video_num_frames_key="vision_world_rgb_video_num_frames",
-            depth_key="vision_world_depth",
-            raw_rgb_key="vision_world_rgb",
-            video_suffix="world_rgb",
-        ):
-            organized["schema_version"] = np.array("sonic_episode_v4_multicam")
-        if _store_sonic_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=left_wrist_rgb_frames,
-            depth_frames=left_wrist_depth_frames,
-            frame_indices=left_wrist_indices,
-            indices_key="vision_left_wrist_frame_indices",
-            video_path_key="vision_left_wrist_rgb_video_path",
-            video_fps_key="vision_left_wrist_rgb_video_fps",
-            video_num_frames_key="vision_left_wrist_rgb_video_num_frames",
-            depth_key="vision_left_wrist_depth",
-            raw_rgb_key="vision_left_wrist_rgb",
-            video_suffix="left_wrist_rgb",
-        ):
-            organized["schema_version"] = np.array("sonic_episode_v4_multicam")
-        if _store_sonic_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=right_wrist_rgb_frames,
-            depth_frames=right_wrist_depth_frames,
-            frame_indices=right_wrist_indices,
-            indices_key="vision_right_wrist_frame_indices",
-            video_path_key="vision_right_wrist_rgb_video_path",
-            video_fps_key="vision_right_wrist_rgb_video_fps",
-            video_num_frames_key="vision_right_wrist_rgb_video_num_frames",
-            depth_key="vision_right_wrist_depth",
-            raw_rgb_key="vision_right_wrist_rgb",
-            video_suffix="right_wrist_rgb",
-        ):
-            organized["schema_version"] = np.array("sonic_episode_v4_multicam")
+    control_dt = float(meta.get("control_dt", 0.0) or 0.0)
+    video_fps = float(1.0 / control_dt) if control_dt > 1e-6 else 30.0
+    store_camera_streams(
+        organized,
+        data_buffer,
+        vision_getter=lambda frame: frame["env"]["vision"],
+        timestamp_us=timestamp_us,
+        save_dir=save_dir,
+        task_name=task_name or meta["task"],
+        fps=video_fps,
+        video_writer=write_rgb_video_mp4,
+        multicam_schema="sonic_episode_v4_multicam",
+    )
 
     add_env_object_frame_arrays(organized, data_buffer)
     add_episode_init_env_object_fields(organized, first.get("episode_init_env"))
@@ -1655,6 +1499,27 @@ class SonicActionProvider(ActionProvider):
         self._replay_decoder_ang_vel_hist = None
         self._replay_decoder_gravity_dir_hist = None
         self._replay_decoder_last_action_hist = None
+        self._replay_vr_position = None
+        self._replay_vr_orientation = None
+        self._replay_encoder_latent = None
+        self._replay_decoder_raw_action = None
+        self._replay_decoder_target_action = None
+        self._replay_raw_frame_indices = None
+        self._replay_timestamp_monotonic = None
+        self._replay_timestamp_realtime = None
+        self._replay_raw_timestamp_monotonic = None
+        self._replay_raw_timestamp_realtime = None
+        self._replay_consumed_new_this_step = None
+        self._replay_consumed_control_step = None
+        self._replay_executed_source_frame_index = None
+        self._replay_executed_source_timestamp_realtime = None
+        self._replay_executed_source_timestamp_monotonic = None
+        self._replay_executed_source_control_step = None
+        self._replay_vla_action = None
+        self._replay_vla_action_raw = None
+        self._replay_vla_action_executed = None
+        self._replay_vla_action_executed_raw = None
+        self._replay_current_frame_idx = None
         self._replay_object_states = {}
         self._replay_initial_object_states = {}
         self._replay_initial_object_state_compared = False
@@ -1970,12 +1835,7 @@ class SonicActionProvider(ActionProvider):
             raise FileNotFoundError(f"[SonicActionProvider] replay file not found: {replay_path}")
 
         def _load_array(data, *keys, required=False):
-            for key in keys:
-                if key in data:
-                    return np.asarray(data[key]).copy()
-            if required:
-                raise KeyError(f"[SonicActionProvider] replay npz missing keys: {keys}")
-            return None
+            return load_replay_array(data, *keys, required=required, error_prefix="[SonicActionProvider]")
 
         with np.load(replay_path, allow_pickle=True) as replay_data:
             self._replay_body_targets = _load_array(
@@ -2020,8 +1880,13 @@ class SonicActionProvider(ActionProvider):
                     self._replay_hand_right = np.stack(
                         [right_close if row[1] >= 0.5 else right_open for row in hand_binary], axis=0
                     ).astype(np.float32)
-            self._replay_smpl_joints = _load_array(replay_data, "human_smpl_joints")
-            self._replay_smpl_pose = _load_array(replay_data, "human_smpl_pose")
+            self._replay_passthrough = SourceFieldPassthrough.from_npz(
+                replay_data,
+                SONIC_DIRECT_REPLAY_PASSTHROUGH_KEYS,
+                aliases=SONIC_PASSTHROUGH_ALIASES,
+            )
+            self._replay_smpl_joints = self._replay_passthrough.get_array("human_smpl_joints")
+            self._replay_smpl_pose = self._replay_passthrough.get_array("human_smpl_pose")
             self._replay_body_quat_w = _load_array(replay_data, "human_body_quat_w")
             self._replay_human_body_pos = _load_array(replay_data, "human_body_pos")
             self._replay_human_joint_pos = _load_array(replay_data, "human_joint_pos")
@@ -2054,71 +1919,60 @@ class SonicActionProvider(ActionProvider):
                 replay_data,
                 "anchor_heading_align_quat_wxyz",
             )
-            self._replay_encoder_input = _load_array(replay_data, "encoder_input")
-            self._replay_encoder_smpl_joint_window = _load_array(replay_data, "encoder_smpl_joint_window")
-            self._replay_encoder_anchor_window = _load_array(replay_data, "encoder_anchor_window")
-            self._replay_encoder_wrist_window = _load_array(replay_data, "encoder_wrist_window")
-            self._replay_encoder_motion_joint_pos_hist = _load_array(
+            self._replay_encoder_input = self._replay_passthrough.get_array("encoder_input")
+            self._replay_encoder_smpl_joint_window = self._replay_passthrough.get_array("encoder_smpl_joint_window")
+            self._replay_encoder_anchor_window = self._replay_passthrough.get_array("encoder_anchor_window")
+            self._replay_encoder_wrist_window = self._replay_passthrough.get_array("encoder_wrist_window")
+            self._replay_encoder_motion_joint_pos_hist = self._replay_passthrough.get_array("encoder_motion_joint_pos_hist")
+            self._replay_encoder_motion_joint_vel_hist = self._replay_passthrough.get_array("encoder_motion_joint_vel_hist")
+            self._replay_encoder_motion_root_z_hist = self._replay_passthrough.get_array("encoder_motion_root_z_hist")
+            self._replay_encoder_motion_anchor_rot6d_hist = self._replay_passthrough.get_array("encoder_motion_anchor_rot6d_hist")
+            self._replay_encoder_robot_joint_pos_hist = self._replay_passthrough.get_array("encoder_robot_joint_pos_hist")
+            self._replay_encoder_robot_joint_vel_hist = self._replay_passthrough.get_array("encoder_robot_joint_vel_hist")
+            self._replay_decoder_obs = self._replay_passthrough.get_array("decoder_obs")
+            self._replay_decoder_ang_vel_hist = self._replay_passthrough.get_array("decoder_ang_vel_hist")
+            self._replay_decoder_gravity_dir_hist = self._replay_passthrough.get_array("decoder_gravity_dir_hist")
+            self._replay_decoder_last_action_hist = self._replay_passthrough.get_array("decoder_last_action_hist")
+            self._replay_vr_position = self._replay_passthrough.get_array("human_vr_position")
+            self._replay_vr_orientation = self._replay_passthrough.get_array("human_vr_orientation")
+            self._replay_encoder_latent = self._replay_passthrough.get_array("encoder_latent")
+            self._replay_decoder_raw_action = self._replay_passthrough.get_array("decoder_raw_action")
+            self._replay_decoder_target_action = self._replay_passthrough.get_array("decoder_target_action")
+            self._replay_raw_frame_indices = self._replay_passthrough.get_array("raw_frame_index")
+            self._replay_timestamp_monotonic = self._replay_passthrough.get_array("timestamp_monotonic")
+            self._replay_timestamp_realtime = self._replay_passthrough.get_array("timestamp_realtime")
+            self._replay_raw_timestamp_monotonic = self._replay_passthrough.get_array("raw_timestamp_monotonic")
+            self._replay_raw_timestamp_realtime = self._replay_passthrough.get_array("raw_timestamp_realtime")
+            self._replay_consumed_new_this_step = self._replay_passthrough.get_array("consumed_new_this_step")
+            self._replay_consumed_control_step = self._replay_passthrough.get_array("consumed_control_step")
+            self._replay_executed_source_frame_index = self._replay_passthrough.get_array("executed_source_frame_index")
+            self._replay_executed_source_timestamp_realtime = self._replay_passthrough.get_array("executed_source_timestamp_realtime")
+            self._replay_executed_source_timestamp_monotonic = self._replay_passthrough.get_array("executed_source_timestamp_monotonic")
+            self._replay_executed_source_control_step = self._replay_passthrough.get_array("executed_source_control_step")
+            self._replay_vla_action = self._replay_passthrough.get_array("vla_action")
+            self._replay_vla_action_raw = self._replay_passthrough.get_array("vla_action_raw")
+            self._replay_vla_action_executed = self._replay_passthrough.get_array("vla_action_executed")
+            self._replay_vla_action_executed_raw = self._replay_passthrough.get_array("vla_action_executed_raw")
+            self._replay_current_frame_idx = None
+            self._replay_object_states = load_replay_object_states(
                 replay_data,
-                "encoder_motion_joint_pos_hist",
+                prefix="env_obj_",
+                suffixes={
+                    "_position": "position",
+                    "_linear_velocity": "linear_velocity",
+                    "_angular_velocity": "angular_velocity",
+                },
             )
-            self._replay_encoder_motion_joint_vel_hist = _load_array(
+            self._replay_initial_object_states = load_replay_object_states(
                 replay_data,
-                "encoder_motion_joint_vel_hist",
+                prefix="episode_init_env_obj_",
+                suffixes={
+                    "_position": "position",
+                    "_orientation": "orientation",
+                    "_linear_velocity": "linear_velocity",
+                    "_angular_velocity": "angular_velocity",
+                },
             )
-            self._replay_encoder_motion_root_z_hist = _load_array(
-                replay_data,
-                "encoder_motion_root_z_hist",
-            )
-            self._replay_encoder_motion_anchor_rot6d_hist = _load_array(
-                replay_data,
-                "encoder_motion_anchor_rot6d_hist",
-            )
-            self._replay_encoder_robot_joint_pos_hist = _load_array(
-                replay_data,
-                "encoder_robot_joint_pos_hist",
-            )
-            self._replay_encoder_robot_joint_vel_hist = _load_array(
-                replay_data,
-                "encoder_robot_joint_vel_hist",
-            )
-            self._replay_decoder_obs = _load_array(replay_data, "decoder_obs")
-            self._replay_decoder_ang_vel_hist = _load_array(replay_data, "decoder_ang_vel_hist")
-            self._replay_decoder_gravity_dir_hist = _load_array(replay_data, "decoder_gravity_dir_hist")
-            self._replay_decoder_last_action_hist = _load_array(replay_data, "decoder_last_action_hist")
-            self._replay_object_states = {}
-            self._replay_initial_object_states = {}
-            replay_object_suffixes = {
-                "_position": "position",
-                "_linear_velocity": "linear_velocity",
-                "_angular_velocity": "angular_velocity",
-            }
-            for key in replay_data.files:
-                if not key.startswith("env_obj_"):
-                    continue
-                for suffix, field_name in replay_object_suffixes.items():
-                    if key.endswith(suffix):
-                        object_name = key[len("env_obj_") : -len(suffix)]
-                        self._replay_object_states.setdefault(object_name, {})[field_name] = np.asarray(
-                            replay_data[key]
-                        ).copy()
-                        break
-            replay_initial_object_suffixes = {
-                "_position": "position",
-                "_orientation": "orientation",
-                "_linear_velocity": "linear_velocity",
-                "_angular_velocity": "angular_velocity",
-            }
-            for key in replay_data.files:
-                if not key.startswith("episode_init_env_obj_"):
-                    continue
-                for suffix, field_name in replay_initial_object_suffixes.items():
-                    if key.endswith(suffix):
-                        object_name = key[len("episode_init_env_obj_") : -len(suffix)]
-                        self._replay_initial_object_states.setdefault(object_name, {})[field_name] = np.asarray(
-                            replay_data[key]
-                        ).copy()
-                        break
             if "num_frames" in replay_data:
                 self._replay_num_frames = int(np.asarray(replay_data["num_frames"]).item())
             else:
@@ -2985,7 +2839,51 @@ class SonicActionProvider(ActionProvider):
                 self._replay_consumed_anchor_rot6d[frame_idx], dtype=np.float32
             ).reshape(6)
 
+    def _apply_replay_canonical_actions(self, frame_idx: int) -> None:
+        """Restore source canonical and executed action metadata for a direct_replay frame."""
+        vla_action = getattr(self, "_replay_vla_action", None)
+        if vla_action is not None and frame_idx < len(vla_action):
+            self._latest_canonical_action = np.asarray(
+                vla_action[frame_idx], dtype=np.float32
+            ).reshape(-1).copy()
+        vla_action_raw = getattr(self, "_replay_vla_action_raw", None)
+        if vla_action_raw is not None and frame_idx < len(vla_action_raw):
+            self._latest_canonical_action_raw = np.asarray(
+                vla_action_raw[frame_idx], dtype=np.float32
+            ).reshape(-1).copy()
+        vla_exec = getattr(self, "_replay_vla_action_executed", None)
+        if vla_exec is not None and frame_idx < len(vla_exec):
+            self._latest_executed_canonical_action = np.asarray(
+                vla_exec[frame_idx], dtype=np.float32
+            ).reshape(-1).copy()
+        vla_exec_raw = getattr(self, "_replay_vla_action_executed_raw", None)
+        if vla_exec_raw is not None and frame_idx < len(vla_exec_raw):
+            self._latest_executed_canonical_action_raw = np.asarray(
+                vla_exec_raw[frame_idx], dtype=np.float32
+            ).reshape(-1).copy()
+        exec_src_frame = getattr(self, "_replay_executed_source_frame_index", None)
+        if exec_src_frame is not None and frame_idx < len(exec_src_frame):
+            self._latest_executed_source_frame_index = int(
+                np.asarray(exec_src_frame[frame_idx]).reshape(-1)[-1]
+            )
+        exec_src_rt = getattr(self, "_replay_executed_source_timestamp_realtime", None)
+        if exec_src_rt is not None and frame_idx < len(exec_src_rt):
+            self._latest_executed_source_timestamp_realtime = float(
+                np.asarray(exec_src_rt[frame_idx]).reshape(-1)[-1]
+            )
+        exec_src_mono = getattr(self, "_replay_executed_source_timestamp_monotonic", None)
+        if exec_src_mono is not None and frame_idx < len(exec_src_mono):
+            self._latest_executed_source_timestamp_monotonic = float(
+                np.asarray(exec_src_mono[frame_idx]).reshape(-1)[-1]
+            )
+        exec_src_step = getattr(self, "_replay_executed_source_control_step", None)
+        if exec_src_step is not None and frame_idx < len(exec_src_step):
+            self._latest_executed_source_control_step = int(
+                np.asarray(exec_src_step[frame_idx]).reshape(-1)[-1]
+            )
+
     def _prepare_replay_frame(self, frame_idx: int) -> np.ndarray | None:
+        self._replay_current_frame_idx = int(frame_idx)
         self._set_replay_hand_targets(frame_idx)
         self._apply_replay_raw_human_context(frame_idx)
         self._apply_replay_anchor_state(frame_idx)
@@ -2996,25 +2894,54 @@ class SonicActionProvider(ActionProvider):
             self._latest_frame_index = frame_idx
         if self._replay_heading_increment is not None and frame_idx < len(self._replay_heading_increment):
             self._latest_heading_increment = float(np.asarray(self._replay_heading_increment[frame_idx]).reshape(-1)[-1])
-        if self._replay_mode == "direct_replay":
-            if self._replay_body_targets is None or frame_idx >= len(self._replay_body_targets):
-                return None
-            sonic_targets = np.asarray(self._replay_body_targets[frame_idx], dtype=np.float32).reshape(-1)
-            if sonic_targets.shape[0] != 29:
-                raise ValueError(
-                    f"[SonicActionProvider] direct_replay target must have 29 dims, got {sonic_targets.shape}"
-                )
-            self._latest_decoder_target = sonic_targets.copy()
-            return sonic_targets.copy()
+
+        raw_frame_indices = getattr(self, "_replay_raw_frame_indices", None)
+        if raw_frame_indices is not None and frame_idx < len(raw_frame_indices):
+            self._raw_input_frame_index = int(np.asarray(raw_frame_indices[frame_idx]).reshape(-1)[-1])
+        ts_mono = getattr(self, "_replay_timestamp_monotonic", None)
+        if ts_mono is not None and frame_idx < len(ts_mono):
+            self._latest_timestamp_monotonic = float(np.asarray(ts_mono[frame_idx]).reshape(-1)[-1])
+        ts_rt = getattr(self, "_replay_timestamp_realtime", None)
+        if ts_rt is not None and frame_idx < len(ts_rt):
+            self._latest_timestamp_realtime = float(np.asarray(ts_rt[frame_idx]).reshape(-1)[-1])
+        raw_ts_mono = getattr(self, "_replay_raw_timestamp_monotonic", None)
+        if raw_ts_mono is not None and frame_idx < len(raw_ts_mono):
+            self._raw_input_timestamp_monotonic = float(np.asarray(raw_ts_mono[frame_idx]).reshape(-1)[-1])
+        raw_ts_rt = getattr(self, "_replay_raw_timestamp_realtime", None)
+        if raw_ts_rt is not None and frame_idx < len(raw_ts_rt):
+            self._raw_input_timestamp_realtime = float(np.asarray(raw_ts_rt[frame_idx]).reshape(-1)[-1])
+        consumed_new = getattr(self, "_replay_consumed_new_this_step", None)
+        if consumed_new is not None and frame_idx < len(consumed_new):
+            self._latest_consumed_new_this_step = bool(np.asarray(consumed_new[frame_idx]).reshape(-1)[-1])
+        consumed_step = getattr(self, "_replay_consumed_control_step", None)
+        if consumed_step is not None and frame_idx < len(consumed_step):
+            self._latest_consumed_control_step = int(np.asarray(consumed_step[frame_idx]).reshape(-1)[-1])
+
+        vr_pos = getattr(self, "_replay_vr_position", None)
+        if vr_pos is not None and frame_idx < len(vr_pos):
+            self._vr_3pt_position = np.asarray(vr_pos[frame_idx], dtype=np.float32).reshape(-1).copy()
+        vr_ori = getattr(self, "_replay_vr_orientation", None)
+        if vr_ori is not None and frame_idx < len(vr_ori):
+            self._vr_3pt_orientation = np.asarray(vr_ori[frame_idx], dtype=np.float32).reshape(-1).copy()
+        enc_latent = getattr(self, "_replay_encoder_latent", None)
+        if enc_latent is not None and frame_idx < len(enc_latent):
+            self._latent = np.asarray(enc_latent[frame_idx], dtype=np.float32).reshape(1, -1).copy()
+        dec_raw = getattr(self, "_replay_decoder_raw_action", None)
+        if dec_raw is not None and frame_idx < len(dec_raw):
+            self._latest_decoder_raw_action = np.asarray(dec_raw[frame_idx], dtype=np.float32).reshape(29).copy()
 
         restored_current_frame = False
+        ref_smpl_window = getattr(self, "_ref_smpl_joints_window", None)
+        body_rot6d_buf = getattr(self, "_body_rot6d_buf", None)
+        ref_body_quat_window = getattr(self, "_ref_body_quat_window", None)
         if self._replay_encoder_smpl_joint_window is not None and frame_idx < len(self._replay_encoder_smpl_joint_window):
             self._latest_smpl_joint_window = np.asarray(
                 self._replay_encoder_smpl_joint_window[frame_idx], dtype=np.float32
             ).copy()
             if self._latest_smpl_joint_window.shape == self._smpl_joints_buf.shape:
                 self._smpl_joints_buf[:] = self._latest_smpl_joint_window
-                self._ref_smpl_joints_window[:] = self._latest_smpl_joint_window
+                if ref_smpl_window is not None:
+                    ref_smpl_window[:] = self._latest_smpl_joint_window
                 self._smpl_data_valid = bool(np.abs(self._latest_smpl_joint_window[-1]).sum() > 0.01)
                 self._smpl_history_fill = _STEP1_FRAMES if self._smpl_data_valid else 0
                 restored_current_frame = True
@@ -3022,8 +2949,8 @@ class SonicActionProvider(ActionProvider):
             self._latest_anchor_window = np.asarray(
                 self._replay_encoder_anchor_window[frame_idx], dtype=np.float32
             ).copy()
-            if self._latest_anchor_window.shape == self._body_rot6d_buf.shape:
-                self._body_rot6d_buf[:] = self._latest_anchor_window
+            if body_rot6d_buf is not None and self._latest_anchor_window.shape == body_rot6d_buf.shape:
+                body_rot6d_buf[:] = self._latest_anchor_window
                 restored_current_frame = True
         if self._replay_encoder_wrist_window is not None and frame_idx < len(self._replay_encoder_wrist_window):
             self._latest_wrist_window = np.asarray(
@@ -3097,9 +3024,10 @@ class SonicActionProvider(ActionProvider):
             current = np.asarray(self._replay_smpl_joints[frame_idx], dtype=np.float32)
             if current.shape == self._smpl_joints_buf[-1].shape:
                 self._smpl_joints_buf[-1] = current
-                self._ref_smpl_joints_window[-1] = current
+                if ref_smpl_window is not None:
+                    ref_smpl_window[-1] = current
                 self._smpl_data_valid = bool(np.abs(current).sum() > 0.01)
-                if self._smpl_data_valid and self._smpl_history_fill == 0:
+                if self._smpl_data_valid and getattr(self, "_smpl_history_fill", 0) == 0:
                     self._smpl_history_fill = 1
                 restored_current_frame = True
         if self._replay_smpl_pose is not None and frame_idx < len(self._replay_smpl_pose):
@@ -3109,7 +3037,8 @@ class SonicActionProvider(ActionProvider):
         if self._replay_body_quat_w is not None and frame_idx < len(self._replay_body_quat_w):
             current = np.asarray(self._replay_body_quat_w[frame_idx], dtype=np.float32).reshape(-1)
             if current.shape[0] >= 4:
-                self._ref_body_quat_window[-1] = current[:4]
+                if ref_body_quat_window is not None:
+                    ref_body_quat_window[-1] = current[:4]
                 restored_current_frame = True
         if self._replay_joint_pos is not None and frame_idx < len(self._replay_joint_pos):
             current = np.asarray(self._replay_joint_pos[frame_idx], dtype=np.float32).reshape(-1)
@@ -3129,6 +3058,22 @@ class SonicActionProvider(ActionProvider):
                     self._motion_joint_vel_hist[-1] = current
         if restored_current_frame:
             self._ref_window_valid = True
+
+        if self._replay_mode == "direct_replay":
+            if self._replay_body_targets is None or frame_idx >= len(self._replay_body_targets):
+                return None
+            sonic_targets = np.asarray(self._replay_body_targets[frame_idx], dtype=np.float32).reshape(-1)
+            if sonic_targets.shape[0] != 29:
+                raise ValueError(
+                    f"[SonicActionProvider] direct_replay target must have 29 dims, got {sonic_targets.shape}"
+                )
+            dec_target = getattr(self, "_replay_decoder_target_action", None)
+            if dec_target is not None and frame_idx < len(dec_target):
+                self._latest_decoder_target = np.asarray(dec_target[frame_idx], dtype=np.float32).reshape(29).copy()
+            else:
+                self._latest_decoder_target = sonic_targets.copy()
+            return sonic_targets.copy()
+
         return None
 
     def _run_gear_sonic_replay_inference(self, frame_idx: int) -> np.ndarray:
@@ -3191,148 +3136,47 @@ class SonicActionProvider(ActionProvider):
             return self._run_gear_sonic()
 
     def _log_replay_joint_position_error(self, current_pos: np.ndarray, frame_idx: int) -> None:
-        if self._replay_joint_pos is None or len(self._replay_joint_pos) == 0:
-            return
-        compare_idx = min(frame_idx + 1, len(self._replay_joint_pos) - 1)
-        recorded = np.asarray(self._replay_joint_pos[compare_idx], dtype=np.float32).reshape(-1)
-        current = np.asarray(current_pos, dtype=np.float32).reshape(-1)
-        dims = min(current.shape[0], recorded.shape[0])
-        if dims <= 0:
-            return
-        err = np.abs(current[:dims] - recorded[:dims])
-        mae = float(err.mean())
-        max_err = float(err.max())
-        self._replay_joint_mae_sum += mae
-        self._replay_joint_mae_count += 1
-        running_mae = self._replay_joint_mae_sum / max(1, self._replay_joint_mae_count)
-        if frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0:
-            print(
-                f"[SonicActionProvider] Replay joint err: frame={frame_idx} "
-                f"compare_to_recorded_frame={compare_idx} "
-                f"mae={mae:.6f} rad max={max_err:.6f} rad "
-                f"running_mae={running_mae:.6f} rad"
-            )
+        self._replay_joint_mae_sum, self._replay_joint_mae_count = log_replay_joint_position_error(
+            current_pos,
+            self._replay_joint_pos,
+            frame_idx,
+            mae_sum=self._replay_joint_mae_sum,
+            mae_count=self._replay_joint_mae_count,
+            provider_label="SonicActionProvider",
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def _resolve_replay_object_scene_key(self, object_name: str) -> str | None:
         return resolve_env_object_scene_key(self.env, self.env.cfg, object_name)
 
     def _get_current_replay_object_state(self, object_name: str) -> dict | None:
-        scene_key = self._resolve_replay_object_scene_key(object_name)
-        if scene_key is None:
-            return None
-        try:
-            obj = self.env.scene[scene_key]
-            root_state = obj.data.root_state_w
-            return {
-                "position": root_state[0, 0:3].detach().cpu().numpy().astype(np.float32),
-                "orientation": root_state[0, 3:7].detach().cpu().numpy().astype(np.float32),
-                "linear_velocity": root_state[0, 7:10].detach().cpu().numpy().astype(np.float32),
-                "angular_velocity": root_state[0, 10:13].detach().cpu().numpy().astype(np.float32),
-            }
-        except Exception:
-            return None
+        from action_provider.rerecord_core import get_current_replay_object_state
+
+        return get_current_replay_object_state(self.env, object_name, include_orientation=True)
 
     def _log_replay_initial_object_state_error(self) -> None:
         if self._replay_initial_object_state_compared:
             return
         self._replay_initial_object_state_compared = True
-        if not self._replay_initial_object_states:
-            return
-
-        field_units = {
-            "position": "m",
-            "linear_velocity": "m/s",
-            "angular_velocity": "rad/s",
-        }
-        field_labels = {
-            "position": "init_pos",
-            "linear_velocity": "init_lin_vel",
-            "angular_velocity": "init_ang_vel",
-        }
-
-        for object_name, recorded_fields in self._replay_initial_object_states.items():
-            current_state = self._get_current_replay_object_state(object_name)
-            if current_state is None:
-                continue
-
-            parts = []
-            for field_name in ("position", "linear_velocity", "angular_velocity"):
-                recorded = recorded_fields.get(field_name)
-                if recorded is None:
-                    continue
-                recorded_arr = np.asarray(recorded, dtype=np.float32).reshape(-1)
-                current_arr = np.asarray(current_state[field_name], dtype=np.float32).reshape(-1)
-                dims = min(current_arr.shape[0], recorded_arr.shape[0])
-                if dims <= 0:
-                    continue
-                err = np.abs(current_arr[:dims] - recorded_arr[:dims])
-                parts.append(
-                    f"{field_labels[field_name]}_mae={float(err.mean()):.6f} {field_units[field_name]} "
-                    f"max={float(err.max()):.6f} {field_units[field_name]}"
-                )
-
-            if parts:
-                print(
-                    f"[SonicActionProvider] Replay env init err: object={object_name} "
-                    + " ".join(parts)
-                )
+        log_replay_initial_object_state_error(
+            self.env,
+            self._replay_initial_object_states,
+            provider_label="SonicActionProvider",
+        )
 
     def _log_replay_object_state_error(self, frame_idx: int) -> None:
         if not self._replay_object_states:
             self._log_replay_initial_object_state_error()
             return
-        if not (frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0):
-            return
-
-        field_units = {
-            "position": "m",
-            "linear_velocity": "m/s",
-            "angular_velocity": "rad/s",
-        }
-        field_labels = {
-            "position": "pos",
-            "linear_velocity": "lin_vel",
-            "angular_velocity": "ang_vel",
-        }
-
-        for object_name, recorded_fields in self._replay_object_states.items():
-            current_state = self._get_current_replay_object_state(object_name)
-            if current_state is None:
-                continue
-
-            parts = []
-            object_compare_idx = None
-            for field_name in ("position", "linear_velocity", "angular_velocity"):
-                recorded_series = recorded_fields.get(field_name)
-                if recorded_series is None or len(recorded_series) == 0:
-                    continue
-                compare_idx = min(frame_idx + 1, len(recorded_series) - 1)
-                object_compare_idx = compare_idx
-                recorded = np.asarray(recorded_series[compare_idx], dtype=np.float32).reshape(-1)
-                current = np.asarray(current_state[field_name], dtype=np.float32).reshape(-1)
-                dims = min(current.shape[0], recorded.shape[0])
-                if dims <= 0:
-                    continue
-                err = np.abs(current[:dims] - recorded[:dims])
-                mae = float(err.mean())
-                max_err = float(err.max())
-                stat_key = (object_name, field_name)
-                self._replay_object_err_sums[stat_key] = self._replay_object_err_sums.get(stat_key, 0.0) + mae
-                self._replay_object_err_counts[stat_key] = self._replay_object_err_counts.get(stat_key, 0) + 1
-                running_mae = self._replay_object_err_sums[stat_key] / self._replay_object_err_counts[stat_key]
-                unit = field_units[field_name]
-                parts.append(
-                    f"{field_labels[field_name]}_mae={mae:.6f} {unit} "
-                    f"max={max_err:.6f} {unit} running={running_mae:.6f} {unit}"
-                )
-
-            if parts:
-                print(
-                    f"[SonicActionProvider] Replay env err: frame={frame_idx} "
-                    f"compare_to_recorded_frame={object_compare_idx if object_compare_idx is not None else frame_idx} "
-                    f"object={object_name} "
-                    + " ".join(parts)
-                )
+        log_replay_object_state_error(
+            self.env,
+            self._replay_object_states,
+            frame_idx,
+            err_sums=self._replay_object_err_sums,
+            err_counts=self._replay_object_err_counts,
+            provider_label="SonicActionProvider",
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def on_env_reset(self):
         try:
@@ -3752,47 +3596,10 @@ class SonicActionProvider(ActionProvider):
         return collect_recordable_env_object_states(self.env, self.env.cfg)
 
     def _collect_vision_state(self) -> dict[str, Any]:
-        vision = {
-            "rgb": None,
-            "depth": None,
-            "world_rgb": None,
-            "world_depth": None,
-            "left_wrist_rgb": None,
-            "left_wrist_depth": None,
-            "right_wrist_rgb": None,
-            "right_wrist_depth": None,
-        }
-        try:
-            if "front_camera" in self.env.scene.keys():
-                camera = self.env.scene["front_camera"]
-                if "rgb" in camera.data.output:
-                    vision["rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-
-            if self._record_world_camera and "world_camera" in self.env.scene.keys():
-                camera = self.env.scene["world_camera"]
-                if "rgb" in camera.data.output:
-                    vision["world_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["world_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-
-            if "left_wrist_camera" in self.env.scene.keys():
-                camera = self.env.scene["left_wrist_camera"]
-                if "rgb" in camera.data.output:
-                    vision["left_wrist_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["left_wrist_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-
-            if "right_wrist_camera" in self.env.scene.keys():
-                camera = self.env.scene["right_wrist_camera"]
-                if "rgb" in camera.data.output:
-                    vision["right_wrist_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["right_wrist_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-        except Exception:
-            return vision
-        return vision
+        return collect_multicam_vision_state(
+            self.env,
+            include_world=bool(self._record_world_camera),
+        )
 
     def _collect_recording_data(
         self,
@@ -5623,6 +5430,8 @@ class SonicActionProvider(ActionProvider):
             self._latest_canonical_action = canonical_action_aligned.astype(np.float32, copy=True)
             sonic_exec_bundle = self._apply_sonic_output_delay(sonic_targets)
             sonic_targets = sonic_exec_bundle["body_action_29dof"].astype(np.float32, copy=True)
+            if self._replay_enabled and self._replay_mode == "direct_replay" and replay_frame_idx is not None:
+                self._apply_replay_canonical_actions(replay_frame_idx)
 
             if debug_log:
                 sonic_targets_str = np.array2string(

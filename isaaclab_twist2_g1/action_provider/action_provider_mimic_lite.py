@@ -11,7 +11,22 @@ import torch
 
 from action_provider.action_base import ActionProvider, ReplayComplete
 from action_provider.mimic_lite_runtime import MIMIC_LITE_JOINT_ORDER, MimicLitePolicyRuntime
-from action_provider.recording_common import AsyncEpisodeRecorder
+from action_provider.recording_common import (
+    AsyncEpisodeRecorder,
+    decode_json_frame_array,
+    extract_controller_binary_signals,
+)
+from action_provider.rerecord_core import (
+    collect_multicam_vision_state,
+    load_replay_array,
+    load_replay_object_states,
+    log_replay_joint_position_error,
+    log_replay_object_state_error,
+    populate_common_episode_fields,
+    reward_scalar as _reward_scalar,
+    reward_success_flag as _reward_success_flag,
+    store_camera_streams,
+)
 from action_provider.recording_control import (
     get_recording_control_identity,
     should_accept_recording_control,
@@ -35,7 +50,6 @@ from common_env_objects import (
     get_current_episode_object_seed_info,
     resolve_env_object_scene_key,
 )
-from tools.get_reward import get_step_reward_value
 
 try:
     import redis
@@ -53,6 +67,8 @@ from action_provider.vla_robot_current_local_runtime_v3 import (
     VLA_ROBOT_CURRENT_LOCAL_V3_STATE_DIM as SONIC_VLA_STATE_DIM,
 )
 from action_provider.vla_smpl_runtime import (
+    CanonicalPoseActionRecorder,
+    build_vla_observation_state,
     quat_from_roll_pitch_yaw_wxyz,
     quat_mul_wxyz,
     quat_normalize_wxyz,
@@ -81,61 +97,6 @@ def _json_string(obj):
     return json.dumps(obj, ensure_ascii=False)
 
 
-def _reward_scalar(env) -> float:
-    try:
-        reward = get_step_reward_value(env)
-        if isinstance(reward, torch.Tensor):
-            if reward.numel() == 0:
-                return 0.0
-            return float(reward.detach().reshape(-1)[0].item())
-        return float(reward)
-    except Exception:
-        return 0.0
-
-
-def _reward_success_flag(reward: float, tol: float = 1e-6) -> bool:
-    try:
-        return float(reward) > float(tol)
-    except Exception:
-        return False
-
-
-def _store_camera_stream(
-    organized: dict[str, Any],
-    *,
-    save_dir: str | None,
-    task_name: str,
-    timestamp_us: int,
-    fps: float,
-    frames: list[np.ndarray],
-    depth_frames: list[np.ndarray],
-    frame_indices: list[int],
-    indices_key: str,
-    video_path_key: str,
-    video_fps_key: str,
-    video_num_frames_key: str,
-    depth_key: str,
-    raw_rgb_key: str,
-    video_suffix: str,
-) -> bool:
-    if not frames:
-        return False
-    organized[indices_key] = np.array(frame_indices, dtype=np.int32)
-    organized[video_fps_key] = np.array(fps, dtype=np.float32)
-    if save_dir:
-        basename = f"{task_name}_{timestamp_us}_{video_suffix}.mp4"
-        video_relpath = os.path.join("videos", basename)
-        video_abspath = os.path.join(save_dir, video_relpath)
-        written = write_rgb_video_mp4(frames, video_abspath, fps=fps)
-        organized[video_path_key] = np.array(video_relpath)
-        organized[video_num_frames_key] = np.array(written, dtype=np.int32)
-    else:
-        organized[raw_rgb_key] = np.array(frames, dtype=np.uint8)
-    if depth_frames:
-        organized[depth_key] = np.asarray(depth_frames, dtype=np.float16)
-    return True
-
-
 def _organize_mimic_lite_episode(
     data_buffer: list[dict[str, Any]],
     timestamp_us: int,
@@ -146,6 +107,7 @@ def _organize_mimic_lite_episode(
         raise ValueError("empty mimic_lite recording buffer")
 
     first = data_buffer[0]
+    last = data_buffer[-1]
     meta = first["meta"]
     num_frames = len(data_buffer)
 
@@ -158,6 +120,16 @@ def _organize_mimic_lite_episode(
             values.append(np.asarray(current))
         return np.stack(values).astype(dtype) if dtype is not None else np.stack(values)
 
+    def _controller_binary_col(name: str) -> np.ndarray:
+        vals = []
+        for frame in data_buffer:
+            cb = frame.get("human_raw", {}).get("controller_binary")
+            if isinstance(cb, dict):
+                vals.append(bool(cb.get(name, False)))
+            else:
+                vals.append(False)
+        return np.asarray(vals, dtype=np.bool_)
+
     organized: dict[str, Any] = {
         "schema_version": np.array("mimic_lite_episode_v1"),
         "task": np.array(meta["task"]),
@@ -169,8 +141,6 @@ def _organize_mimic_lite_episode(
         "meta_decimation": np.array(meta["decimation"], dtype=np.int32),
         "meta_onnx_path": np.array(meta.get("onnx_path", "")),
         "meta_yaml_path": np.array(meta.get("yaml_path", "")),
-        "episode_object_seed": np.array(meta.get("episode_object_seed") if meta.get("episode_object_seed") is not None else -1, dtype=np.int64),
-        "episode_object_seed_source": np.array(meta.get("episode_object_seed_source") or ""),
         "frame_index": _stack(("markers", "frame_index"), np.int64),
         "episode_step": _stack(("markers", "episode_step"), np.int64),
         "timestamp_wall": _stack(("markers", "timestamp_wall"), np.float64),
@@ -191,6 +161,12 @@ def _organize_mimic_lite_episode(
         "human_raw_controller_data_json": np.array(
             [_json_string(frame["human_raw"]["controller_data"]) for frame in data_buffer]
         ),
+        "pico_left_grip_binary": _controller_binary_col("left_grip_binary"),
+        "pico_right_grip_binary": _controller_binary_col("right_grip_binary"),
+        "pico_left_close_trigger_binary": _controller_binary_col("left_close_trigger_binary"),
+        "pico_right_close_trigger_binary": _controller_binary_col("right_close_trigger_binary"),
+        "pico_left_open_trigger_binary": _controller_binary_col("left_open_trigger_binary"),
+        "pico_right_open_trigger_binary": _controller_binary_col("right_open_trigger_binary"),
         "mimic_command": _stack(("mimic_model_io", "command"), np.float32),
         "mimic_policy": _stack(("mimic_model_io", "policy"), np.float32),
         "mimic_policy_action": _stack(("mimic_model_io", "policy_action"), np.float32),
@@ -207,126 +183,42 @@ def _organize_mimic_lite_episode(
         "action_body_effort_target": _stack(("action", "body_effort_target"), np.float32),
         "action_hand_action_left": _stack(("action", "hand_action_left"), np.float32),
         "action_hand_action_right": _stack(("action", "hand_action_right"), np.float32),
-        "env": {},
     }
-    # Vision: extract per-frame camera data and encode RGB as MP4 video files.
-    front_rgb_frames = []
-    front_depth_frames = []
-    front_vision_indices = []
-    world_rgb_frames = []
-    world_depth_frames = []
-    world_vision_indices = []
-    left_wrist_rgb_frames = []
-    left_wrist_depth_frames = []
-    left_wrist_indices = []
-    right_wrist_rgb_frames = []
-    right_wrist_depth_frames = []
-    right_wrist_indices = []
-    for idx, frame in enumerate(data_buffer):
-        vision = frame["env"].get("vision") or {}
-        rgb = vision.get("rgb")
-        depth = vision.get("depth")
-        if rgb is not None:
-            front_rgb_frames.append(rgb)
-            front_vision_indices.append(idx)
-        if depth is not None:
-            front_depth_frames.append(depth)
-        world_rgb = vision.get("world_rgb")
-        world_depth = vision.get("world_depth")
-        if world_rgb is not None:
-            world_rgb_frames.append(world_rgb)
-            world_vision_indices.append(idx)
-        if world_depth is not None:
-            world_depth_frames.append(world_depth)
-        left_rgb = vision.get("left_wrist_rgb")
-        left_depth = vision.get("left_wrist_depth")
-        if left_rgb is not None:
-            left_wrist_rgb_frames.append(left_rgb)
-            left_wrist_indices.append(idx)
-        if left_depth is not None:
-            left_wrist_depth_frames.append(left_depth)
-        right_rgb = vision.get("right_wrist_rgb")
-        right_depth = vision.get("right_wrist_depth")
-        if right_rgb is not None:
-            right_wrist_rgb_frames.append(right_rgb)
-            right_wrist_indices.append(idx)
-        if right_depth is not None:
-            right_wrist_depth_frames.append(right_depth)
-    if front_rgb_frames or world_rgb_frames or left_wrist_rgb_frames or right_wrist_rgb_frames:
-        organized["vision_storage_format"] = np.array("video_v1")
-        control_dt = float(meta.get("control_dt", 0.0) or 0.0)
-        video_fps = float(1.0 / control_dt) if control_dt > 1e-6 else 30.0
-        _store_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=front_rgb_frames,
-            depth_frames=front_depth_frames,
-            frame_indices=front_vision_indices,
-            indices_key="vision_frame_indices",
-            video_path_key="vision_rgb_video_path",
-            video_fps_key="vision_rgb_video_fps",
-            video_num_frames_key="vision_rgb_video_num_frames",
-            depth_key="vision_depth",
-            raw_rgb_key="vision_rgb",
-            video_suffix="front_rgb",
-        )
-        if _store_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=world_rgb_frames,
-            depth_frames=world_depth_frames,
-            frame_indices=world_vision_indices,
-            indices_key="vision_world_frame_indices",
-            video_path_key="vision_world_rgb_video_path",
-            video_fps_key="vision_world_rgb_video_fps",
-            video_num_frames_key="vision_world_rgb_video_num_frames",
-            depth_key="vision_world_depth",
-            raw_rgb_key="vision_world_rgb",
-            video_suffix="world_rgb",
-        ):
-            organized["schema_version"] = np.array("mimic_lite_episode_v2_multicam")
-        if _store_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=left_wrist_rgb_frames,
-            depth_frames=left_wrist_depth_frames,
-            frame_indices=left_wrist_indices,
-            indices_key="vision_left_wrist_frame_indices",
-            video_path_key="vision_left_wrist_rgb_video_path",
-            video_fps_key="vision_left_wrist_rgb_video_fps",
-            video_num_frames_key="vision_left_wrist_rgb_video_num_frames",
-            depth_key="vision_left_wrist_depth",
-            raw_rgb_key="vision_left_wrist_rgb",
-            video_suffix="left_wrist_rgb",
-        ):
-            organized["schema_version"] = np.array("mimic_lite_episode_v2_multicam")
-        if _store_camera_stream(
-            organized,
-            save_dir=save_dir,
-            task_name=task_name or meta["task"],
-            timestamp_us=timestamp_us,
-            fps=video_fps,
-            frames=right_wrist_rgb_frames,
-            depth_frames=right_wrist_depth_frames,
-            frame_indices=right_wrist_indices,
-            indices_key="vision_right_wrist_frame_indices",
-            video_path_key="vision_right_wrist_rgb_video_path",
-            video_fps_key="vision_right_wrist_rgb_video_fps",
-            video_num_frames_key="vision_right_wrist_rgb_video_num_frames",
-            depth_key="vision_right_wrist_depth",
-            raw_rgb_key="vision_right_wrist_rgb",
-            video_suffix="right_wrist_rgb",
-        ):
-            organized["schema_version"] = np.array("mimic_lite_episode_v2_multicam")
+    populate_common_episode_fields(
+        organized,
+        data_buffer,
+        seed=meta.get("episode_object_seed"),
+        seed_source=meta.get("episode_object_seed_source"),
+    )
+
+    if all("vla" in frame for frame in data_buffer):
+        vla_state = _stack(("vla", "canonical_state"), np.float32)
+        vla_action = _stack(("vla", "canonical_action"), np.float32)
+        organized["vla_state"] = vla_state
+        organized["vla_state_root_rot6d"] = vla_state[:, :6]
+        organized["vla_state_dof_pos_29"] = vla_state[:, 6:35]
+        organized["vla_state_dof_vel_29"] = vla_state[:, 35:64]
+        organized["vla_action"] = vla_action
+        organized["vla_action_root_xy_delta"] = vla_action[:, :2]
+        organized["vla_action_root_z"] = vla_action[:, 2:3]
+        organized["vla_action_root_rot6d"] = vla_action[:, 3:9]
+        organized["vla_action_joint_pos_29"] = vla_action[:, 9:38]
+        organized["vla_action_hand_binary"] = vla_action[:, 38:40]
+        organized["vla_action_hand_binary_2"] = vla_action[:, 38:40]
+
+    control_dt = float(meta.get("control_dt", 0.0) or 0.0)
+    video_fps = float(1.0 / control_dt) if control_dt > 1e-6 else 30.0
+    store_camera_streams(
+        organized,
+        data_buffer,
+        vision_getter=lambda frame: frame.get("env", {}).get("vision"),
+        timestamp_us=timestamp_us,
+        save_dir=save_dir,
+        task_name=task_name or meta["task"],
+        fps=video_fps,
+        video_writer=write_rgb_video_mp4,
+        multicam_schema="mimic_lite_episode_v2_multicam",
+    )
     add_env_object_frame_arrays(organized, data_buffer)
     add_episode_init_env_object_fields(organized, first.get("episode_init_env"))
     return organized
@@ -482,6 +374,7 @@ class MimicLiteActionProvider(ActionProvider):
         self._latest_recording_control_sequence = -1
         self._latest_recording_control_identity = None
         self._raw_controller_data = None
+        self._canonical_pose_recorder = CanonicalPoseActionRecorder()
         self._command_edge_this_frame = "none"
         self._default_full_pos_t = self.env.scene["robot"].data.default_joint_pos.clone().squeeze(0).to(self.device)
 
@@ -495,6 +388,13 @@ class MimicLiteActionProvider(ActionProvider):
         self._replay_recorded_joint_pos = None
         self._replay_hand_left = None
         self._replay_hand_right = None
+        self._replay_human_raw_left_hand = None
+        self._replay_human_raw_right_hand = None
+        self._replay_human_raw_controller_json = []
+        self._replay_human_recording_control_json = []
+        self._replay_frame_indices = None
+        self._replay_vla_action = None
+        self._latest_replay_frame_index = None
         self._replay_object_states: dict[str, dict[str, Any]] = {}
         self._replay_num_frames = 0
         self._replay_cursor = 0
@@ -928,44 +828,10 @@ class MimicLiteActionProvider(ActionProvider):
         return collect_recordable_env_object_states(self.env, self.env.cfg)
 
     def _collect_vision_state(self) -> dict[str, Any]:
-        vision: dict[str, Any] = {
-            "rgb": None,
-            "depth": None,
-            "world_rgb": None,
-            "world_depth": None,
-            "left_wrist_rgb": None,
-            "left_wrist_depth": None,
-            "right_wrist_rgb": None,
-            "right_wrist_depth": None,
-        }
-        try:
-            if "front_camera" in self.env.scene.keys():
-                camera = self.env.scene["front_camera"]
-                if "rgb" in camera.data.output:
-                    vision["rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-            if self._record_world_camera and "world_camera" in self.env.scene.keys():
-                camera = self.env.scene["world_camera"]
-                if "rgb" in camera.data.output:
-                    vision["world_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["world_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-            if "left_wrist_camera" in self.env.scene.keys():
-                camera = self.env.scene["left_wrist_camera"]
-                if "rgb" in camera.data.output:
-                    vision["left_wrist_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["left_wrist_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-            if "right_wrist_camera" in self.env.scene.keys():
-                camera = self.env.scene["right_wrist_camera"]
-                if "rgb" in camera.data.output:
-                    vision["right_wrist_rgb"] = camera.data.output["rgb"][0].cpu().numpy().copy()
-                if "distance_to_image_plane" in camera.data.output:
-                    vision["right_wrist_depth"] = camera.data.output["distance_to_image_plane"][0].cpu().numpy().copy()
-        except Exception:
-            pass
-        return vision
+        return collect_multicam_vision_state(
+            self.env,
+            include_world=bool(self._record_world_camera),
+        )
 
     def _reset_reference_state(self) -> None:
         """Return the live reference to the state a fresh episode starts in.
@@ -1026,6 +892,8 @@ class MimicLiteActionProvider(ActionProvider):
         self._torque_mode_configured = False
         self._latest_recording_control = None
         self._raw_controller_data = None
+        self._canonical_pose_recorder.reset()
+        self._latest_replay_frame_index = None
         self._command_edge_this_frame = "none"
         if self._replay_enabled:
             self._replay_cursor = 0
@@ -1238,12 +1106,7 @@ class MimicLiteActionProvider(ActionProvider):
         raise ValueError(f"[MimicLite] Unsupported replay_mode: {replay_mode}")
 
     def _load_replay_array(self, replay_data, *keys, required=False):
-        for key in keys:
-            if key in replay_data:
-                return np.asarray(replay_data[key]).copy()
-        if required:
-            raise KeyError(f"[MimicLite] replay npz missing keys: {keys}")
-        return None
+        return load_replay_array(replay_data, *keys, required=required, error_prefix="[MimicLite]")
 
     def _setup_local_replay(self):
         replay_path = Path(self._replay_file).expanduser().resolve()
@@ -1283,23 +1146,39 @@ class MimicLiteActionProvider(ActionProvider):
             self._replay_human_raw_joint_vel = self._load_replay_array(
                 replay_data, "human_raw_joint_vel",
             )
-            self._replay_object_states = {}
-            replay_object_suffixes = {
-                "_position": "position",
-                "_orientation": "orientation",
-                "_linear_velocity": "linear_velocity",
-                "_angular_velocity": "angular_velocity",
-            }
-            for key in replay_data.files:
-                if not key.startswith("env_obj_"):
-                    continue
-                for suffix, field_name in replay_object_suffixes.items():
-                    if key.endswith(suffix):
-                        object_name = key[len("env_obj_") : -len(suffix)]
-                        self._replay_object_states.setdefault(object_name, {})[field_name] = np.asarray(
-                            replay_data[key]
-                        ).copy()
-                        break
+            self._replay_human_raw_left_hand = self._load_replay_array(
+                replay_data, "human_raw_left_hand",
+            )
+            self._replay_human_raw_right_hand = self._load_replay_array(
+                replay_data, "human_raw_right_hand",
+            )
+            self._replay_frame_indices = self._load_replay_array(
+                replay_data, "frame_index",
+            )
+            self._replay_vla_action = self._load_replay_array(
+                replay_data, "vla_action",
+            )
+            self._replay_human_raw_controller_json = decode_json_frame_array(
+                replay_data["human_raw_controller_data_json"]
+                if "human_raw_controller_data_json" in replay_data
+                else None
+            )
+            self._replay_human_recording_control_json = decode_json_frame_array(
+                replay_data["human_recording_control_json"]
+                if "human_recording_control_json" in replay_data
+                else None
+            )
+            self._latest_replay_frame_index = None
+            self._replay_object_states = load_replay_object_states(
+                replay_data,
+                prefix="env_obj_",
+                suffixes={
+                    "_position": "position",
+                    "_orientation": "orientation",
+                    "_linear_velocity": "linear_velocity",
+                    "_angular_velocity": "angular_velocity",
+                },
+            )
 
         candidate_arrays = [
             arr for arr in [
@@ -1391,6 +1270,23 @@ class MimicLiteActionProvider(ActionProvider):
             self._last_ref_joint_vel = np.asarray(
                 self._replay_human_raw_joint_vel[frame_idx], dtype=np.float32
             ).reshape(29).copy()
+        ctrl_json = getattr(self, "_replay_human_raw_controller_json", [])
+        if frame_idx < len(ctrl_json):
+            self._raw_controller_data = ctrl_json[frame_idx]
+        else:
+            self._raw_controller_data = None
+        rc_json = getattr(self, "_replay_human_recording_control_json", [])
+        if frame_idx < len(rc_json):
+            self._latest_recording_control = rc_json[frame_idx]
+        else:
+            self._latest_recording_control = None
+        frame_indices = getattr(self, "_replay_frame_indices", None)
+        if frame_indices is not None and frame_idx < len(frame_indices):
+            self._latest_replay_frame_index = int(
+                np.asarray(frame_indices[frame_idx]).reshape(-1)[-1]
+            )
+        else:
+            self._latest_replay_frame_index = None
 
     def _run_replay_policy(self, frame_idx: int) -> dict[str, np.ndarray]:
         """Return a result dict matching MimicLitePolicyRuntime.step output."""
@@ -1494,8 +1390,6 @@ class MimicLiteActionProvider(ActionProvider):
             or len(self._replay_recorded_joint_pos) == 0
         ):
             return
-        compare_idx = min(frame_idx + 1, len(self._replay_recorded_joint_pos) - 1)
-        recorded = np.asarray(self._replay_recorded_joint_pos[compare_idx], dtype=np.float32).reshape(-1)
         current = (
             self.env.scene["robot"].data.joint_pos[0, self._body_idx]
             .detach()
@@ -1504,93 +1398,33 @@ class MimicLiteActionProvider(ActionProvider):
             .astype(np.float32)
             .reshape(-1)
         )
-        dims = min(current.shape[0], recorded.shape[0])
-        if dims <= 0:
-            return
-        err = np.abs(current[:dims] - recorded[:dims])
-        mae = float(err.mean())
-        max_err = float(err.max())
-        self._replay_joint_mae_sum += mae
-        self._replay_joint_mae_count += 1
-        running_mae = self._replay_joint_mae_sum / max(1, self._replay_joint_mae_count)
-        if frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0:
-            print(
-                f"[MimicLite] Replay joint err: frame={frame_idx} "
-                f"compare_to_recorded_frame={compare_idx} "
-                f"mae={mae:.6f} rad max={max_err:.6f} rad "
-                f"running_mae={running_mae:.6f} rad"
-            )
+        self._replay_joint_mae_sum, self._replay_joint_mae_count = log_replay_joint_position_error(
+            current,
+            self._replay_recorded_joint_pos,
+            frame_idx,
+            mae_sum=self._replay_joint_mae_sum,
+            mae_count=self._replay_joint_mae_count,
+            provider_label="MimicLite",
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def _get_current_replay_object_state(self, object_name: str) -> dict | None:
-        scene_key = resolve_env_object_scene_key(self.env, self.env.cfg, object_name)
-        if scene_key is None:
-            return None
-        try:
-            obj = self.env.scene[scene_key]
-            root_state = obj.data.root_state_w
-            return {
-                "position": root_state[0, 0:3].detach().cpu().numpy().astype(np.float32),
-                "linear_velocity": root_state[0, 7:10].detach().cpu().numpy().astype(np.float32),
-                "angular_velocity": root_state[0, 10:13].detach().cpu().numpy().astype(np.float32),
-            }
-        except Exception:
-            return None
+        from action_provider.rerecord_core import get_current_replay_object_state
+
+        return get_current_replay_object_state(self.env, object_name, include_orientation=False)
 
     def _log_replay_object_state_error(self, frame_idx: int) -> None:
         if not self._replay_enabled or not self._replay_object_states:
             return
-        if not (frame_idx < 3 or frame_idx % self._replay_joint_err_log_interval == 0):
-            return
-
-        field_units = {
-            "position": "m",
-            "linear_velocity": "m/s",
-            "angular_velocity": "rad/s",
-        }
-        field_labels = {
-            "position": "pos",
-            "linear_velocity": "lin_vel",
-            "angular_velocity": "ang_vel",
-        }
-
-        for object_name, recorded_fields in self._replay_object_states.items():
-            current_state = self._get_current_replay_object_state(object_name)
-            if current_state is None:
-                continue
-
-            parts = []
-            object_compare_idx = None
-            for field_name in ("position", "linear_velocity", "angular_velocity"):
-                recorded_series = recorded_fields.get(field_name)
-                if recorded_series is None or len(recorded_series) == 0:
-                    continue
-                compare_idx = min(frame_idx + 1, len(recorded_series) - 1)
-                object_compare_idx = compare_idx
-                recorded = np.asarray(recorded_series[compare_idx], dtype=np.float32).reshape(-1)
-                current = np.asarray(current_state[field_name], dtype=np.float32).reshape(-1)
-                dims = min(current.shape[0], recorded.shape[0])
-                if dims <= 0:
-                    continue
-                err = np.abs(current[:dims] - recorded[:dims])
-                mae = float(err.mean())
-                max_err = float(err.max())
-                stat_key = (object_name, field_name)
-                self._replay_object_err_sums[stat_key] = self._replay_object_err_sums.get(stat_key, 0.0) + mae
-                self._replay_object_err_counts[stat_key] = self._replay_object_err_counts.get(stat_key, 0) + 1
-                running_mae = self._replay_object_err_sums[stat_key] / self._replay_object_err_counts[stat_key]
-                unit = field_units[field_name]
-                parts.append(
-                    f"{field_labels[field_name]}_mae={mae:.6f} {unit} "
-                    f"max={max_err:.6f} {unit} running={running_mae:.6f} {unit}"
-                )
-
-            if parts:
-                print(
-                    f"[MimicLite] Replay env err: frame={frame_idx} "
-                    f"compare_to_recorded_frame={object_compare_idx if object_compare_idx is not None else frame_idx} "
-                    f"object={object_name} "
-                    + " ".join(parts)
-                )
+        log_replay_object_state_error(
+            self.env,
+            self._replay_object_states,
+            frame_idx,
+            err_sums=self._replay_object_err_sums,
+            err_counts=self._replay_object_err_counts,
+            provider_label="MimicLite",
+            log_every=self._replay_joint_err_log_interval,
+        )
 
     def _read_reference(self):
         raw = self._redis_client.mget(
@@ -1751,6 +1585,52 @@ class MimicLiteActionProvider(ActionProvider):
         seed_info = get_current_episode_object_seed_info(self.env.cfg)
         left_hand_arr = np.asarray(left_hand, dtype=np.float32).reshape(-1) if left_hand is not None else np.zeros((7,), dtype=np.float32)
         right_hand_arr = np.asarray(right_hand, dtype=np.float32).reshape(-1) if right_hand is not None else np.zeros((7,), dtype=np.float32)
+        replay_raw_left = getattr(self, "_replay_human_raw_left_hand", None)
+        replay_raw_right = getattr(self, "_replay_human_raw_right_hand", None)
+        raw_left_arr = (
+            np.asarray(replay_raw_left[self._replay_cursor - 1], dtype=np.float32).reshape(-1)
+            if self._replay_enabled and replay_raw_left is not None and 0 < self._replay_cursor <= len(replay_raw_left)
+            else left_hand_arr
+        )
+        raw_right_arr = (
+            np.asarray(replay_raw_right[self._replay_cursor - 1], dtype=np.float32).reshape(-1)
+            if self._replay_enabled and replay_raw_right is not None and 0 < self._replay_cursor <= len(replay_raw_right)
+            else right_hand_arr
+        )
+        controller_binary = extract_controller_binary_signals(self._raw_controller_data)
+        canonical_state = build_vla_observation_state(
+            root_orientation_wxyz=root_state[0, 3:7].cpu().numpy().astype(np.float32),
+            joint_pos_canonical_29=joint_pos,
+            joint_vel_canonical_29=joint_vel,
+        )
+        use_vla = bool(getattr(self, "_use_lerobot_vla", False))
+        latest_vla_action = getattr(self, "_latest_vla_action", None)
+        if use_vla and latest_vla_action is not None:
+            canonical_action = np.asarray(latest_vla_action, dtype=np.float32).copy()
+        else:
+            recorder = getattr(self, "_canonical_pose_recorder", None)
+            if recorder is None:
+                recorder = CanonicalPoseActionRecorder()
+                self._canonical_pose_recorder = recorder
+            hand_binary = np.array(
+                [
+                    float(getattr(self, "_left_hand_binary_state", False))
+                    if use_vla
+                    else float(controller_binary["left_grip_binary"]),
+                    float(getattr(self, "_right_hand_binary_state", False))
+                    if use_vla
+                    else float(controller_binary["right_grip_binary"]),
+                ],
+                dtype=np.float32,
+            )
+            canonical_action = recorder.step(
+                body_pos_world=self._last_ref_body_pos,
+                body_quat_wxyz=self._last_ref_body_quat,
+                joint_pos_canonical_29=self._last_ref_joint_pos,
+                hand_binary=hand_binary,
+            )
+        replay_frame_marker = getattr(self, "_latest_replay_frame_index", None)
+        frame_index_val = int(replay_frame_marker) if replay_frame_marker is not None else int(self._frame_count)
         return {
             "meta": {
                 "task": self.task_name,
@@ -1765,7 +1645,7 @@ class MimicLiteActionProvider(ActionProvider):
             },
             "episode_init_env": self._episode_init_env_state,
             "markers": {
-                "frame_index": int(self._frame_count),
+                "frame_index": frame_index_val,
                 "episode_step": int(self.recording_manager.frame_count),
                 "timestamp_wall": float(time.time()),
                 "recording_command": self._command_edge_this_frame,
@@ -1777,9 +1657,10 @@ class MimicLiteActionProvider(ActionProvider):
                 "save_triggered": bool(self._command_edge_this_frame == "save"),
             },
             "human_raw": {
-                "left_hand": left_hand_arr.copy(),
-                "right_hand": right_hand_arr.copy(),
+                "left_hand": raw_left_arr.copy(),
+                "right_hand": raw_right_arr.copy(),
                 "controller_data": self._raw_controller_data,
+                "controller_binary": controller_binary,
                 "recording_control": self._latest_recording_control,
                 "body_quat_w": self._last_ref_body_quat.copy(),
                 "body_pos": self._last_ref_body_pos.copy(),
@@ -1808,6 +1689,10 @@ class MimicLiteActionProvider(ActionProvider):
                 "body_effort_target": body_effort_target.astype(np.float32).copy(),
                 "hand_action_left": left_hand_arr.copy(),
                 "hand_action_right": right_hand_arr.copy(),
+            },
+            "vla": {
+                "canonical_state": canonical_state,
+                "canonical_action": canonical_action,
             },
             "env": {
                 **self._collect_env_state(),

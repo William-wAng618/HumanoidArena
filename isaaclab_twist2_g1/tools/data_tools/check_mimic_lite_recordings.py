@@ -2,7 +2,7 @@
 """Pre-rerecord integrity check for MimicLite recordings.
 
 Validates raw MimicLite teleoperation episodes before they are replayed through
-``rerecord_mimic_lite_recordings_to_multicam.py``. Catches the failure modes that would
+``rerecord_multicam.py --backend mimic_lite``. Catches the failure modes that would
 otherwise surface only as a silent ``missing_output`` inside a batch job:
 
 * unreadable / wrong-schema npz, missing core or vision arrays
