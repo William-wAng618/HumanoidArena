@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import sys
 import tempfile
 import unittest
@@ -25,7 +26,9 @@ from action_provider.action_provider_sonic import (
     _default_vla_action,
     _organize_sonic_episode,
 )
+from common_env_objects import get_current_episode_object_seed_info
 from mimic_lite2lerobot_refpose_v3_1 import MimicAsSonicView
+from sim_runtime.scene_setup import ReplayStateRestorer
 import smpl_lerobot_v3_common as v3_common
 
 
@@ -434,6 +437,450 @@ class DirectReplayHumanReferenceTests(unittest.TestCase):
             provider = _make_mimic_provider(npz_path)
             provider._setup_local_replay()
             self.assertIsNotNone(provider._run_replay_policy(0))
+
+
+class DirectReplayFullSchemaAndSeedTests(unittest.TestCase):
+    def test_sonic_direct_replay_restores_all_model_io_timestamps_counters_and_vla(self) -> None:
+        rng = np.random.default_rng(2026)
+        arrays = _sonic_source_arrays()
+        # Realistic SMPL frame-0 where no teleop frame arrived yet.
+        arrays["frame_index"] = np.array([-1, 100, 101, 102], dtype=np.int64)
+        arrays["human_body_pos"] = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [-3.7, -1.2, 0.8],
+                [-3.68, -1.19, 0.81],
+                [-3.65, -1.18, 0.82],
+            ],
+            dtype=np.float32,
+        )
+        arrays["decoder_target_action"] = arrays["final_body_action_29dof"].copy()
+        arrays["decoder_target_action"][0] += 0.25
+        arrays["final_body_action_29dof_pre_delay"] = arrays["decoder_target_action"].copy()
+
+        # 18 previously zeroed arrays
+        smpl_joint_window = rng.normal(size=(NUM_FRAMES, 10, 24, 3)).astype(np.float32)
+        anchor_window = rng.normal(size=(NUM_FRAMES, 10, 6)).astype(np.float32)
+        wrist_window = rng.normal(size=(NUM_FRAMES, 10, 6)).astype(np.float32)
+        arrays.update(
+            {
+                "human_smpl_joints": rng.normal(size=(NUM_FRAMES, 24, 3)).astype(np.float32),
+                "human_smpl_pose": rng.normal(size=(NUM_FRAMES, 21, 3)).astype(np.float32),
+                "human_vr_position": rng.normal(size=(NUM_FRAMES, 9)).astype(np.float32),
+                "human_vr_orientation": rng.normal(size=(NUM_FRAMES, 12)).astype(np.float32),
+                "encoder_input": rng.normal(size=(NUM_FRAMES, 1762)).astype(np.float32),
+                "encoder_smpl_joint_window": smpl_joint_window,
+                "encoder_anchor_window": anchor_window,
+                "encoder_wrist_window": wrist_window,
+                "encoder_motion_joint_vel_hist": rng.normal(size=(NUM_FRAMES, 46, 29)).astype(np.float32),
+                "encoder_motion_root_z_hist": rng.normal(size=(NUM_FRAMES, 46)).astype(np.float32),
+                "encoder_robot_joint_pos_hist": rng.normal(size=(NUM_FRAMES, 10, 29)).astype(np.float32),
+                "encoder_robot_joint_vel_hist": rng.normal(size=(NUM_FRAMES, 10, 29)).astype(np.float32),
+                "encoder_latent": rng.normal(size=(NUM_FRAMES, 64)).astype(np.float32),
+                "decoder_obs": rng.normal(size=(NUM_FRAMES, 994)).astype(np.float32),
+                "decoder_ang_vel_hist": rng.normal(size=(NUM_FRAMES, 10, 3)).astype(np.float32),
+                "decoder_gravity_dir_hist": rng.normal(size=(NUM_FRAMES, 10, 3)).astype(np.float32),
+                "decoder_raw_action": rng.normal(size=(NUM_FRAMES, 29)).astype(np.float32),
+                "vla_action_body_token": np.concatenate(
+                    [
+                        smpl_joint_window[:, -1].reshape(NUM_FRAMES, -1),
+                        anchor_window[:, -1].reshape(NUM_FRAMES, -1),
+                        wrist_window[:, -1].reshape(NUM_FRAMES, -1),
+                    ],
+                    axis=1,
+                ).astype(np.float32),
+                # 3 previously frozen-to-default arrays
+                "encoder_motion_joint_pos_hist": rng.normal(size=(NUM_FRAMES, 46, 29)).astype(np.float32),
+                "encoder_motion_anchor_rot6d_hist": rng.normal(size=(NUM_FRAMES, 46, 6)).astype(np.float32),
+                "decoder_last_action_hist": rng.normal(size=(NUM_FRAMES, 10, 29)).astype(np.float32),
+                # 8 timestamp arrays
+                "timestamp_monotonic": np.array([10.1, 10.2, 10.3, 10.4], dtype=np.float64),
+                "timestamp_realtime": np.array([1700.1, 1700.2, 1700.3, 1700.4], dtype=np.float64),
+                "raw_timestamp_monotonic": np.array([10.05, 10.15, 10.25, 10.35], dtype=np.float64),
+                "raw_timestamp_realtime": np.array([1700.05, 1700.15, 1700.25, 1700.35], dtype=np.float64),
+                "consumed_timestamp_monotonic": np.array([10.1, 10.2, 10.3, 10.4], dtype=np.float64),
+                "consumed_timestamp_realtime": np.array([1700.1, 1700.2, 1700.3, 1700.4], dtype=np.float64),
+                "executed_source_timestamp_realtime": np.array([1700.09, 1700.19, 1700.29, 1700.39], dtype=np.float64),
+                "executed_source_timestamp_monotonic": np.array([10.09, 10.19, 10.29, 10.39], dtype=np.float64),
+                # 3 previously -1 counters + consumed_new_this_step + executed_source_frame_index
+                "raw_frame_index": np.array([99, 100, 101, 102], dtype=np.int64),
+                "consumed_control_step": np.array([1, 2, 3, 4], dtype=np.int64),
+                "executed_source_control_step": np.array([0, 1, 2, 3], dtype=np.int64),
+                "executed_source_frame_index": np.array([-1, 99, 100, 101], dtype=np.int64),
+                "consumed_new_this_step": np.array([False, True, True, False], dtype=np.bool_),
+            }
+        )
+        vla_action = rng.normal(size=(NUM_FRAMES, 40)).astype(np.float32)
+        vla_action[0, 2] = 0.8
+        vla_action[1, 0:2] = 0.0
+        arrays["vla_action"] = vla_action
+        arrays["vla_action_raw"] = vla_action + 0.1
+        arrays["vla_action_executed"] = vla_action + 0.2
+        arrays["vla_action_executed_raw"] = vla_action + 0.3
+        arrays["robot_qpos_before_decimation"] = np.zeros((NUM_FRAMES, 29), dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            npz_path = Path(tmp_dir) / "sonic_full_source.npz"
+            _write_npz(npz_path, arrays)
+            provider = _make_sonic_provider(npz_path, replay_mode="direct_replay")
+            provider._setup_local_replay()
+
+            frames = []
+            for frame_idx in range(NUM_FRAMES):
+                # Mirror get_action() resetting consumed_new_this_step before _prepare_replay_frame
+                provider._latest_consumed_new_this_step = False
+                targets = provider._prepare_replay_frame(frame_idx)
+                np.testing.assert_array_equal(targets, arrays["final_body_action_29dof"][frame_idx])
+                if hasattr(provider, "_apply_replay_canonical_actions"):
+                    provider._apply_replay_canonical_actions(frame_idx)
+                provider.recording_manager.frame_count = frame_idx
+                frames.append(
+                    provider._collect_recording_data(
+                        full_action=torch.zeros(43, dtype=torch.float32),
+                        sonic_targets=targets,
+                        body_effort_target=np.zeros(29, dtype=np.float32),
+                    )
+                )
+
+            organized = _organize_sonic_episode(
+                frames,
+                timestamp_us=0,
+                save_dir=None,
+                task_name="test_task",
+            )
+
+            # Verify inference_replay still returns None from _prepare_replay_frame
+            inf_provider = _make_sonic_provider(npz_path, replay_mode="inference_replay")
+            inf_provider._setup_local_replay()
+            self.assertIsNone(inf_provider._prepare_replay_frame(0))
+
+        check_keys = (
+            "human_smpl_joints",
+            "human_smpl_pose",
+            "human_vr_position",
+            "human_vr_orientation",
+            "encoder_input",
+            "encoder_smpl_joint_window",
+            "encoder_anchor_window",
+            "encoder_wrist_window",
+            "encoder_motion_joint_pos_hist",
+            "encoder_motion_joint_vel_hist",
+            "encoder_motion_root_z_hist",
+            "encoder_motion_anchor_rot6d_hist",
+            "encoder_robot_joint_pos_hist",
+            "encoder_robot_joint_vel_hist",
+            "encoder_latent",
+            "decoder_obs",
+            "decoder_ang_vel_hist",
+            "decoder_gravity_dir_hist",
+            "decoder_last_action_hist",
+            "decoder_raw_action",
+            "decoder_target_action",
+            "final_body_action_29dof_pre_delay",
+            "vla_action_body_token",
+            "timestamp_monotonic",
+            "timestamp_realtime",
+            "raw_timestamp_monotonic",
+            "raw_timestamp_realtime",
+            "consumed_timestamp_monotonic",
+            "consumed_timestamp_realtime",
+            "executed_source_timestamp_realtime",
+            "executed_source_timestamp_monotonic",
+            "raw_frame_index",
+            "consumed_control_step",
+            "executed_source_control_step",
+            "executed_source_frame_index",
+            "consumed_new_this_step",
+            "vla_action",
+            "vla_action_raw",
+            "vla_action_executed",
+            "vla_action_executed_raw",
+        )
+        for key in check_keys:
+            np.testing.assert_array_equal(organized[key], arrays[key], err_msg=f"mismatch in {key}")
+
+    def test_mimic_direct_replay_restores_controller_and_emits_aligned_vla_and_rerecord_fields(
+        self,
+    ) -> None:
+        arrays = _mimic_source_arrays()
+        ctrl_frames = [
+            {
+                "LeftController": {
+                    "grip_binary": i in (1, 2),
+                    "close_trigger_binary": i == 1,
+                    "open_trigger_binary": i == 3,
+                },
+                "RightController": {
+                    "grip_binary": i in (2, 3),
+                    "close_trigger_binary": i == 2,
+                    "open_trigger_binary": i == 0,
+                },
+            }
+            for i in range(NUM_FRAMES)
+        ]
+        arrays["human_raw_controller_data_json"] = np.array([json.dumps(c) for c in ctrl_frames])
+        arrays["human_recording_control_json"] = np.array(
+            [json.dumps({"sequence": i, "command": "none", "active": True}) for i in range(NUM_FRAMES)]
+        )
+        arrays["frame_index"] = np.array([10, 11, 12, 13], dtype=np.int64)
+        rng = np.random.default_rng(77)
+        arrays["mimic_command"] = rng.normal(size=(NUM_FRAMES, 304)).astype(np.float32)
+        arrays["mimic_policy"] = rng.normal(size=(NUM_FRAMES, 535)).astype(np.float32)
+        arrays["mimic_policy_action"] = rng.normal(size=(NUM_FRAMES, 29)).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            npz_path = Path(tmp_dir) / "mimic_full_source.npz"
+            _write_npz(npz_path, arrays)
+            provider = _make_mimic_provider(npz_path)
+            provider._setup_local_replay()
+
+            frames = []
+            for frame_idx in range(NUM_FRAMES):
+                result = provider._run_replay_policy(frame_idx)
+                provider.recording_manager.frame_count = frame_idx
+                frame = provider._collect_recording_data(
+                    full_action=torch.zeros(43, dtype=torch.float32),
+                    target_joint_pos=result["target_joint_pos"],
+                    body_effort_target=np.zeros(29, dtype=np.float32),
+                    left_hand=None,
+                    right_hand=None,
+                    command=result["command"],
+                    policy=result["policy"],
+                    policy_action=result["policy_action"],
+                )
+                frames.append(frame)
+
+            frames[-1]["rerecord_final_reward"] = 0.02
+            frames[-1]["rerecord_max_reward"] = 1.0
+            frames[-1]["rerecord_any_success"] = True
+
+            organized = _organize_mimic_lite_episode(
+                frames,
+                timestamp_us=0,
+                save_dir=None,
+                task_name="test_task",
+            )
+
+        self.assertNotIn("env", organized)
+        self.assertNotIn("episode_object_seed", organized)
+        np.testing.assert_array_equal(organized["frame_index"], arrays["frame_index"])
+        np.testing.assert_array_equal(organized["mimic_command"], arrays["mimic_command"])
+        np.testing.assert_array_equal(organized["mimic_policy"], arrays["mimic_policy"])
+        np.testing.assert_array_equal(organized["mimic_policy_action"], arrays["mimic_policy_action"])
+
+        decoded_ctrl = [json.loads(str(s)) for s in organized["human_raw_controller_data_json"]]
+        self.assertEqual(decoded_ctrl, ctrl_frames)
+        decoded_rc = [json.loads(str(s)) for s in organized["human_recording_control_json"]]
+        self.assertEqual(decoded_rc, [{"sequence": i, "command": "none", "active": True} for i in range(NUM_FRAMES)])
+
+        np.testing.assert_array_equal(
+            organized["pico_left_grip_binary"], np.array([False, True, True, False], dtype=np.bool_)
+        )
+        np.testing.assert_array_equal(
+            organized["pico_right_grip_binary"], np.array([False, False, True, True], dtype=np.bool_)
+        )
+        np.testing.assert_array_equal(
+            organized["pico_left_close_trigger_binary"], np.array([False, True, False, False], dtype=np.bool_)
+        )
+        np.testing.assert_array_equal(
+            organized["pico_right_close_trigger_binary"], np.array([False, False, True, False], dtype=np.bool_)
+        )
+        np.testing.assert_array_equal(
+            organized["pico_left_open_trigger_binary"], np.array([False, False, False, True], dtype=np.bool_)
+        )
+        np.testing.assert_array_equal(
+            organized["pico_right_open_trigger_binary"], np.array([True, False, False, False], dtype=np.bool_)
+        )
+
+        self.assertEqual(organized["vla_state"].shape, (NUM_FRAMES, 64))
+        self.assertEqual(organized["vla_state_root_rot6d"].shape, (NUM_FRAMES, 6))
+        self.assertEqual(organized["vla_state_dof_pos_29"].shape, (NUM_FRAMES, 29))
+        self.assertEqual(organized["vla_state_dof_vel_29"].shape, (NUM_FRAMES, 29))
+        self.assertEqual(organized["vla_action"].shape, (NUM_FRAMES, 40))
+        self.assertEqual(organized["vla_action_root_xy_delta"].shape, (NUM_FRAMES, 2))
+        self.assertEqual(organized["vla_action_root_z"].shape, (NUM_FRAMES, 1))
+        self.assertEqual(organized["vla_action_root_rot6d"].shape, (NUM_FRAMES, 6))
+        self.assertEqual(organized["vla_action_joint_pos_29"].shape, (NUM_FRAMES, 29))
+        self.assertEqual(organized["vla_action_hand_binary"].shape, (NUM_FRAMES, 2))
+        self.assertEqual(organized["vla_action_hand_binary_2"].shape, (NUM_FRAMES, 2))
+
+        expected_hand_binary = np.stack(
+            [
+                organized["pico_left_grip_binary"].astype(np.float32),
+                organized["pico_right_grip_binary"].astype(np.float32),
+            ],
+            axis=1,
+        )
+        np.testing.assert_array_equal(organized["vla_action_hand_binary"], expected_hand_binary)
+        np.testing.assert_array_equal(organized["vla_action_hand_binary_2"], expected_hand_binary)
+        np.testing.assert_array_equal(organized["vla_action"][:, 38:40], expected_hand_binary)
+        np.testing.assert_array_equal(organized["vla_action_joint_pos_29"], arrays["human_raw_joint_pos"])
+        np.testing.assert_allclose(
+            organized["vla_action_root_xy_delta"][1:],
+            arrays["human_raw_body_pos"][1:, :2] - arrays["human_raw_body_pos"][:-1, :2],
+            atol=1e-6,
+        )
+        self.assertAlmostEqual(float(organized["rerecord_final_reward"]), 0.02, places=6)
+        self.assertAlmostEqual(float(organized["rerecord_max_reward"]), 1.0, places=6)
+        self.assertTrue(bool(organized["rerecord_any_success"]))
+
+    def test_replay_state_restorer_propagates_episode_object_seed(self) -> None:
+        class _DummyAsset:
+            def __init__(self) -> None:
+                self.data = SimpleNamespace(
+                    default_root_state=torch.zeros(1, 13, dtype=torch.float32),
+                    root_state_w=torch.zeros(1, 13, dtype=torch.float32),
+                )
+                self.writes = 0
+
+            def write_root_state_to_sim(self, state, env_ids=None) -> None:
+                self.writes += 1
+
+        class _DummyScene:
+            def __init__(self, assets: dict[str, _DummyAsset]) -> None:
+                self._assets = assets
+
+            def keys(self):
+                return self._assets.keys()
+
+            def __getitem__(self, key):
+                return self._assets[key]
+
+            def write_data_to_sim(self) -> None:
+                pass
+
+        # Case 1: scene_keys-only explicit restore (like HOI_football / HSI_sit_sofa)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            npz_path = Path(tmp_dir) / "football_src.npz"
+            _write_npz(
+                npz_path,
+                {
+                    "episode_object_seed": np.array(123456789, dtype=np.int64),
+                    "episode_object_seed_source": np.array("time"),
+                    "episode_init_env_obj_football_position": np.array([1.0, 2.0, 0.1], dtype=np.float32),
+                },
+            )
+            football = _DummyAsset()
+            env_cfg = SimpleNamespace(
+                deterministic_object_resets=[
+                    {"record_name": "football", "scene_keys": ["football"]},
+                ]
+            )
+            env = SimpleNamespace(num_envs=1, device="cpu", cfg=env_cfg, scene=_DummyScene({"football": football}))
+            ReplayStateRestorer(str(npz_path)).restore_if_needed(env)
+            self.assertEqual(
+                get_current_episode_object_seed_info(env_cfg),
+                {"seed": 123456789, "source": "time"},
+            )
+
+        # Case 2: task-specific restore returns early without setting seed (like HSI_boxing)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            npz_path = Path(tmp_dir) / "boxing_src.npz"
+            _write_npz(
+                npz_path,
+                {
+                    "episode_object_seed": np.array(987654321, dtype=np.int64),
+                    "episode_object_seed_source": np.array("env_seed"),
+                    "episode_init_env_obj_boxing_target_position": np.array([0.0, 1.0, 1.2], dtype=np.float32),
+                },
+            )
+            env_cfg = SimpleNamespace(
+                recordable_env_objects=[
+                    {"record_name": "boxing_target", "prim_paths": ["/World/envs/env_{env_idx}/BoxingTarget"]},
+                ],
+                restore_replay_initial_env_state=lambda *args, **kwargs: {"boxing_target"},
+            )
+            env = SimpleNamespace(num_envs=1, device="cpu", cfg=env_cfg, scene=_DummyScene({}))
+            ReplayStateRestorer(str(npz_path)).restore_if_needed(env)
+            self.assertEqual(
+                get_current_episode_object_seed_info(env_cfg),
+                {"seed": 987654321, "source": "env_seed"},
+            )
+
+        # Case 3: negative or missing seed does NOT overwrite with -1
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            npz_path = Path(tmp_dir) / "neg_seed.npz"
+            _write_npz(
+                npz_path,
+                {
+                    "episode_object_seed": np.array(-1, dtype=np.int64),
+                    "episode_object_seed_source": np.array(""),
+                },
+            )
+            env_cfg = SimpleNamespace(deterministic_object_resets=[])
+            env = SimpleNamespace(num_envs=1, device="cpu", cfg=env_cfg, scene=_DummyScene({}))
+            ReplayStateRestorer(str(npz_path)).restore_if_needed(env)
+            self.assertEqual(
+                get_current_episode_object_seed_info(env_cfg),
+                {"seed": None, "source": ""},
+            )
+
+    def test_source_field_passthrough_and_schema_validator(self) -> None:
+        from action_provider.rerecord_core import (
+            COMMON_ROBOT_KEYS,
+            COMMON_VLA_ACTION_KEYS,
+            COMMON_VLA_STATE_KEYS,
+            PICO_BINARY_KEYS,
+            SourceFieldPassthrough,
+            validate_episode_dict,
+        )
+
+        source_npz = {
+            "encoder_latent": np.arange(NUM_FRAMES * 4, dtype=np.float32).reshape(NUM_FRAMES, 4) + 1.0,
+            "raw_frame_index": np.arange(NUM_FRAMES, dtype=np.int64) + 10,
+            "timestamp_monotonic": np.linspace(1.0, 2.0, NUM_FRAMES, dtype=np.float64),
+        }
+        pt = SourceFieldPassthrough.from_npz(
+            source_npz,
+            ("encoder_latent", "raw_frame_index", "timestamp_monotonic", "missing_optional"),
+        )
+        self.assertEqual(
+            pt.present_keys(),
+            ("encoder_latent", "raw_frame_index", "timestamp_monotonic"),
+        )
+        sliced = pt.slice_frame(2)
+        np.testing.assert_allclose(sliced["encoder_latent"], source_npz["encoder_latent"][2])
+        self.assertEqual(int(sliced["raw_frame_index"]), 12)
+
+        valid_ep: dict[str, np.ndarray] = {
+            "schema_version": np.array("sonic_episode_v4_multicam"),
+            "num_frames": np.array(NUM_FRAMES, dtype=np.int32),
+            "episode_object_seed": np.array(42, dtype=np.int64),
+            **source_npz,
+        }
+        for key in COMMON_ROBOT_KEYS:
+            valid_ep[key] = np.zeros((NUM_FRAMES, 3), dtype=np.float32)
+        for key in PICO_BINARY_KEYS:
+            valid_ep[key] = np.zeros((NUM_FRAMES,), dtype=np.bool_)
+        for key in COMMON_VLA_STATE_KEYS:
+            valid_ep[key] = np.zeros((NUM_FRAMES, 64), dtype=np.float32)
+        for key in COMMON_VLA_ACTION_KEYS:
+            valid_ep[key] = np.zeros((NUM_FRAMES, 40), dtype=np.float32)
+
+        self.assertEqual(
+            validate_episode_dict(
+                valid_ep,
+                backend="sonic",
+                source_npz=source_npz,
+                passthrough_keys=("encoder_latent", "raw_frame_index", "timestamp_monotonic"),
+            ),
+            [],
+        )
+
+        # Silent zero-fill / -1 collapse and invalid seed MUST be caught
+        broken_ep = dict(valid_ep)
+        broken_ep["encoder_latent"] = np.zeros_like(source_npz["encoder_latent"])
+        broken_ep["raw_frame_index"] = np.full((NUM_FRAMES,), -1, dtype=np.int64)
+        broken_ep["episode_object_seed"] = np.array(-1, dtype=np.int64)
+        errors = validate_episode_dict(
+            broken_ep,
+            backend="sonic",
+            source_npz=source_npz,
+            passthrough_keys=("encoder_latent", "raw_frame_index"),
+        )
+        self.assertTrue(any("collapsed to all-zero: encoder_latent" in e for e in errors), errors)
+        self.assertTrue(any("collapsed to all -1: raw_frame_index" in e for e in errors), errors)
+        self.assertTrue(any("invalid episode_object_seed=-1" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

@@ -8,25 +8,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import gymnasium as gym
 import numpy as np
-from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 from common_env_objects import (
     apply_deterministic_object_resets_with_seed,
     apply_explicit_env_object_states,
     get_recordable_env_object_specs,
+    set_current_episode_object_seed,
 )
-from tasks.common_config import CameraPresets
-from tasks.common_env_config import apply_env_config_yaml
-from tasks.common_runtime import apply_optional_runtime_augments
-from tools.get_stiffness import get_robot_stiffness_from_env
 
 logger = logging.getLogger(__name__)
 
 
 def _resolve_wrist_camera_pair(args: argparse.Namespace, env_cfg: Any):
     """Pick wrist camera presets that match the hand variant in use."""
+    from tasks.common_config import CameraPresets
+
     usd_path = ""
     try:
         usd_path = str(env_cfg.scene.robot.spawn.usd_path).lower()
@@ -65,6 +62,8 @@ def _add_world_camera(env_cfg: Any, args: argparse.Namespace) -> None:
     if existing is not None:
         logger.info("World camera kept from scene config: %s", existing.prim_path)
         return
+    from tasks.common_config import CameraPresets
+
     scene_cfg.world_camera = CameraPresets.g1_world_camera()
     logger.info("World camera added from default preset: %s", scene_cfg.world_camera.prim_path)
 
@@ -98,6 +97,9 @@ def _add_wrist_cameras(env_cfg: Any, args: argparse.Namespace) -> None:
 
 def build_env_cfg(args: argparse.Namespace) -> Any:
     """Build the task env config and apply all CLI and YAML overrides."""
+    from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
+    from tasks.common_env_config import apply_env_config_yaml
+
     env_cfg = parse_env_cfg(args.task, device=args.device, num_envs=1)
     env_cfg.env_name = args.task
 
@@ -121,6 +123,9 @@ def build_env_cfg(args: argparse.Namespace) -> Any:
 
 def create_env(args: argparse.Namespace, env_cfg: Any) -> Any:
     """Instantiate the gym environment and attach the runtime attributes used downstream."""
+    import gymnasium as gym
+    from tools.get_stiffness import get_robot_stiffness_from_env
+
     env = gym.make(args.task, cfg=env_cfg).unwrapped
     # camera_state.py and the action providers read these attributes.
     env._enable_world_camera_stream = bool(getattr(args, "enable_world_camera", False))
@@ -146,6 +151,8 @@ def initialize_task_scene(env: Any, env_cfg: Any, args: argparse.Namespace) -> N
         if callable(init_fn):
             init_fn(env, args)
         else:
+            from tasks.common_runtime import apply_optional_runtime_augments
+
             apply_optional_runtime_augments(args)
             legacy_fn = getattr(env_cfg, "apply_runtime_setup", None)
             if callable(legacy_fn):
@@ -286,6 +293,8 @@ class ReplayStateRestorer:
         spec_by_name = {str(s["record_name"]): s for s in specs if s.get("record_name")}
         seed = init_data.episode_seed
         seed_source = init_data.episode_seed_source or "recorded"
+        if seed is not None and seed >= 0:
+            set_current_episode_object_seed(env.cfg, seed, seed_source)
         task_handled: set[str] = set()
         seed_applied: set[str] = set()
 

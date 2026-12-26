@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import queue
 import threading
@@ -11,6 +12,89 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+
+
+def extract_controller_binary_signals(controller_data: dict | None) -> dict[str, bool]:
+    """Extract normalized Pico binary grip/trigger flags from a controller payload."""
+    def _get_side_data(side_name: str) -> dict:
+        if not isinstance(controller_data, dict):
+            return {}
+        side_data = controller_data.get(side_name, {})
+        return side_data if isinstance(side_data, dict) else {}
+
+    def _get_grip_binary(side_name: str) -> bool:
+        side_data = _get_side_data(side_name)
+        if "grip_binary" in side_data:
+            return bool(side_data.get("grip_binary"))
+        try:
+            if float(side_data.get("index_trig", 0.0)) > 0.5:
+                return True
+            if float(side_data.get("grip", 0.0)) > 0.5:
+                return False
+        except Exception:
+            pass
+        return False
+
+    def _get_close_trigger_binary(side_name: str) -> bool:
+        side_data = _get_side_data(side_name)
+        if "close_trigger_binary" in side_data:
+            return bool(side_data.get("close_trigger_binary"))
+        try:
+            return bool(float(side_data.get("index_trig", 0.0)) > 0.5)
+        except Exception:
+            return False
+
+    def _get_open_trigger_binary(side_name: str) -> bool:
+        side_data = _get_side_data(side_name)
+        if "open_trigger_binary" in side_data:
+            return bool(side_data.get("open_trigger_binary"))
+        try:
+            return bool(float(side_data.get("grip", 0.0)) > 0.5)
+        except Exception:
+            return False
+
+    return {
+        "left_grip_binary": _get_grip_binary("LeftController"),
+        "right_grip_binary": _get_grip_binary("RightController"),
+        "left_close_trigger_binary": _get_close_trigger_binary("LeftController"),
+        "right_close_trigger_binary": _get_close_trigger_binary("RightController"),
+        "left_open_trigger_binary": _get_open_trigger_binary("LeftController"),
+        "right_open_trigger_binary": _get_open_trigger_binary("RightController"),
+    }
+
+
+def decode_json_frame_array(value: Any) -> list[Any]:
+    """Decode a per-frame NPZ array of JSON strings (or scalar JSON list) into a Python list."""
+    if value is None:
+        return []
+    arr = np.asarray(value)
+    if arr.ndim == 0:
+        item = arr.item()
+        if item in (None, ""):
+            return []
+        if isinstance(item, (bytes, bytearray)):
+            item = item.decode("utf-8")
+        if isinstance(item, str):
+            decoded = json.loads(item)
+            return decoded if isinstance(decoded, list) else []
+        if isinstance(item, list):
+            return item
+        return []
+    out: list[Any] = []
+    for raw in arr.reshape(-1):
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        if raw is None or raw == "" or raw == "null":
+            out.append(None)
+            continue
+        if isinstance(raw, str):
+            try:
+                out.append(json.loads(raw))
+            except Exception:
+                out.append(None)
+        else:
+            out.append(raw)
+    return out
 
 
 class AsyncEpisodeRecorder:
