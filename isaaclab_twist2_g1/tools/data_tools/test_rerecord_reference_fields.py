@@ -882,6 +882,66 @@ class DirectReplayFullSchemaAndSeedTests(unittest.TestCase):
         self.assertTrue(any("collapsed to all -1: raw_frame_index" in e for e in errors), errors)
         self.assertTrue(any("invalid episode_object_seed=-1" in e for e in errors), errors)
 
+    def test_sonic_and_mimic_direct_replay_passthrough_session_markers(self) -> None:
+        markers = {
+            "episode_id": np.array(77, dtype=np.int64),
+            "reset_requested": np.array([False, False, False, True], dtype=np.bool_),
+            "reset_completed": np.array([True, False, False, False], dtype=np.bool_),
+            "save_triggered": np.array([False, False, False, True], dtype=np.bool_),
+            "recording_command": np.array(["start", "none", "none", "save"]),
+        }
+        # SONIC
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_path = Path(tmp_dir) / "sonic_markers.npz"
+            payload = _sonic_source_arrays()
+            payload.update(markers)
+            _write_npz(src_path, payload)
+            provider = _make_sonic_provider(src_path, "direct_replay")
+            provider._setup_local_replay()
+            frames = []
+            for i in range(NUM_FRAMES):
+                target = provider._prepare_replay_frame(i)
+                frames.append(
+                    provider._collect_recording_data(
+                        full_action=torch.zeros(43, dtype=torch.float32),
+                        sonic_targets=target,
+                        body_effort_target=np.zeros(29, dtype=np.float32),
+                    )
+                )
+            org = _organize_sonic_episode(frames, timestamp_us=1)
+            self.assertEqual(int(np.asarray(org["episode_id"]).item()), 77)
+            for k in ("reset_requested", "reset_completed", "save_triggered", "recording_command"):
+                np.testing.assert_array_equal(org[k], markers[k])
+
+        # MimicLite
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_path = Path(tmp_dir) / "mimic_markers.npz"
+            payload = _mimic_source_arrays()
+            payload.update(markers)
+            _write_npz(src_path, payload)
+            provider = _make_mimic_provider(src_path, "direct_replay")
+            provider._setup_local_replay()
+            frames = []
+            for i in range(NUM_FRAMES):
+                provider._apply_replay_reference_state(i)
+                provider._replay_cursor = i + 1
+                frames.append(
+                    provider._collect_recording_data(
+                        full_action=torch.zeros(43, dtype=torch.float32),
+                        target_joint_pos=np.zeros(29, dtype=np.float32),
+                        body_effort_target=np.zeros(29, dtype=np.float32),
+                        left_hand=np.zeros(7, dtype=np.float32),
+                        right_hand=np.zeros(7, dtype=np.float32),
+                        command=np.zeros(304, dtype=np.float32),
+                        policy=np.zeros(535, dtype=np.float32),
+                        policy_action=np.zeros(29, dtype=np.float32),
+                    )
+                )
+            org = _organize_mimic_lite_episode(frames, timestamp_us=1)
+            self.assertEqual(int(np.asarray(org["episode_id"]).item()), 77)
+            for k in ("reset_requested", "reset_completed", "save_triggered", "recording_command"):
+                np.testing.assert_array_equal(org[k], markers[k])
+
 
 if __name__ == "__main__":
     unittest.main()
