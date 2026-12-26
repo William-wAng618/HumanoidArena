@@ -32,8 +32,9 @@
 - `run_replay_twist2.sh` / `run_replay_sonic.sh` / `run_mimic_lite_replay.sh`: replay a
   recorded episode. All three require `REPLAY_FILE` and infer the task, backend, and
   env config from it: `REPLAY_FILE=/path/to/episode.npz bash run_replay_sonic.sh`.
-- `run_rerecord.sh`: run rerecording jobs (`--stop-on-error` to abort on the first
-  failure instead of finishing the batch).
+- `run_rerecord.sh`: forwards to the unified `tools/data_tools/rerecord_multicam.py`
+  CLI (`--backend auto|sonic|twist2|mimic_lite`, `--output-root`, `--overwrite`,
+  `--dry-run`, `--stop-on-error` to abort on the first failure instead of finishing the batch).
 - `run_sonic_teleop_server.sh` / `run_twist2_teleop_server.sh`: teleoperation server launchers.
 
 All launch scripts share one runtime entry layer. `script/common/runtime_paths.sh`
