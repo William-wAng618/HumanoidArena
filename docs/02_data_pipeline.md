@@ -94,42 +94,55 @@ Use rerecord to regenerate observations, cameras, or normalized outputs from exi
 
 Rerecord depends on simulator rendering and camera capture. Run it on a machine with a visual/rendering-capable Isaac Sim setup; headless containers may stall or skip camera outputs depending on the deployment.
 
-Unified wrapper:
+Unified wrapper (forwards all arguments to `tools/data_tools/rerecord_multicam.py`):
 
 ```bash
-TWIST2_INPUT_ROOT=/path/to/twist2 \
-SONIC_SOURCE_ROOT=/path/to/sonic \
-TWIST2_PARALLEL_JOBS=1 \
-SONIC_PARALLEL_JOBS=1 \
-bash isaaclab_twist2_g1/run_rerecord.sh
+UNITREE_SIM_PYTHON=/home/dreams/miniconda3/envs/unitree_sim_env/bin/python \
+bash isaaclab_twist2_g1/run_rerecord.sh \
+  --backend auto \
+  --parallel-jobs 4 \
+  /path/to/raw_root
 ```
 
-SONIC rerecord:
+Unified CLI (supports `--backend auto|sonic|twist2|mimic_lite`, `--output-root`, `--overwrite`, `--dry-run`, `--stop-on-error`):
 
 ```bash
-python isaaclab_twist2_g1/tools/data_tools/rerecord_sonic_recordings_to_multicam.py \
-  /path/to/sonic_source_root \
-  --parallel-jobs 1
+python isaaclab_twist2_g1/tools/data_tools/rerecord_multicam.py \
+  --backend sonic \
+  --parallel-jobs 1 \
+  /path/to/sonic_source_root
 ```
 
-TWIST2 rerecord:
+TWIST2 rerecord with perspective (`vision_world_*`) camera:
 
 ```bash
-python isaaclab_twist2_g1/tools/data_tools/rerecord_twist2_recordings_to_multicam.py \
-  /path/to/twist2_input_root \
-  --parallel-jobs 1
+python isaaclab_twist2_g1/tools/data_tools/rerecord_multicam.py \
+  --backend twist2 \
+  --enable-perspective-camera \
+  --parallel-jobs 1 \
+  /path/to/twist2_input_root
 ```
 
-Open-door SONIC rerecord with perspective camera:
+MimicLite rerecord (writes aligned `vla_state`/`vla_action`, `pico_*_binary`, and native `rerecord_*` metrics):
 
 ```bash
-python isaaclab_twist2_g1/tools/data_tools/rerecord_sonic_recordings_to_multicam.py \
-  ${ISAACLAB_ROOT}/recording_data/perspective-use/ \
+python isaaclab_twist2_g1/tools/data_tools/rerecord_multicam.py \
+  --backend mimic_lite \
+  --parallel-jobs 1 \
+  /path/to/mimic_lite_source_root
+```
+
+Open-door SONIC rerecord with perspective camera only:
+
+```bash
+python isaaclab_twist2_g1/tools/data_tools/rerecord_multicam.py \
+  --backend sonic \
   --enable-perspective-camera \
   --disable-front-camera \
   --disable-wrist-cameras \
   --parallel-jobs 1 \
-  --force
+  --overwrite \
+  ${ISAACLAB_ROOT}/recording_data/perspective-use/
 ```
 
 ## 5. Convert NPZ to LeRobot
