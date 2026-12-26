@@ -27,7 +27,10 @@ from action_provider.action_provider_sonic import (
     _organize_sonic_episode,
 )
 from common_env_objects import get_current_episode_object_seed_info
-from mimic_lite2lerobot_refpose_v3_1 import MimicAsSonicView
+try:
+    from mimic_lite2lerobot_refpose_v3_1 import MimicAsSonicView
+except ModuleNotFoundError:
+    MimicAsSonicView = None
 from sim_runtime.scene_setup import ReplayStateRestorer
 import smpl_lerobot_v3_common as v3_common
 
@@ -51,6 +54,8 @@ def _v31_sonic_action_builder():
 def _build_action(data, *, num_frames: int, mimic: bool) -> np.ndarray:
     builder = _v31_sonic_action_builder()
     orientation = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (num_frames, 1))
+    if mimic and MimicAsSonicView is None:
+        raise unittest.SkipTest("MimicAsSonicView requires lerobot.datasets")
     view = MimicAsSonicView(data) if mimic else data
     return builder(view, num_frames=num_frames, robot_root_orientation=orientation)
 
@@ -941,6 +946,78 @@ class DirectReplayFullSchemaAndSeedTests(unittest.TestCase):
             self.assertEqual(int(np.asarray(org["episode_id"]).item()), 77)
             for k in ("reset_requested", "reset_completed", "save_triggered", "recording_command"):
                 np.testing.assert_array_equal(org[k], markers[k])
+
+
+try:
+    import action_provider.action_provider_wh_twist2 as _TWIST2_MOD
+except Exception:
+    _TWIST2_MOD = None
+
+
+@unittest.skipUnless(_TWIST2_MOD is not None, "requires unitree_sim_env (redis/dds)")
+class Twist2WorldCameraSchemaTests(unittest.TestCase):
+    def test_organize_twist2_episode_data_writes_world_camera_stream(self) -> None:
+        from unittest import mock
+
+        num_frames = 2
+        frames = [
+            {
+                "task": "Isaac-Move-PickPlace-Box-G129-Dex3-Wholebody",
+                "human": {
+                    "hand_control": {
+                        "left": np.zeros(7, dtype=np.float32),
+                        "right": np.zeros(7, dtype=np.float32),
+                        "neck": np.zeros(2, dtype=np.float32),
+                    },
+                    "controller_binary": {},
+                    "smplx_data_before_gmr": None,
+                    "human_info": None,
+                },
+                "robot": {
+                    "qpos_before_decimation": np.zeros(29, dtype=np.float32),
+                    "qvel_before_decimation": np.zeros(29, dtype=np.float32),
+                    "root_position": np.zeros(3, dtype=np.float32),
+                    "root_orientation": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                    "root_lin_vel_local": np.zeros(3, dtype=np.float32),
+                    "root_ang_vel_local": np.zeros(3, dtype=np.float32),
+                    "root_lin_vel_world": np.zeros(3, dtype=np.float32),
+                    "root_ang_vel_world": np.zeros(3, dtype=np.float32),
+                    "twist2_inference_qpos": np.zeros(29, dtype=np.float32),
+                    "action_mimic": np.zeros(35, dtype=np.float32),
+                    "observation": {"obs_buf": np.zeros(1432, dtype=np.float32), "semantics": {}},
+                    "vla_state": np.zeros(64, dtype=np.float32),
+                    "vla_action": np.zeros(40, dtype=np.float32),
+                    "vision": {
+                        "rgb": np.zeros((4, 4, 3), dtype=np.uint8),
+                        "depth": np.zeros((4, 4, 1), dtype=np.float16),
+                        "world_rgb": np.full((4, 4, 3), 127, dtype=np.uint8),
+                        "world_depth": np.full((4, 4, 1), 2.0, dtype=np.float16),
+                        "left_wrist_rgb": None,
+                        "left_wrist_depth": None,
+                        "right_wrist_rgb": None,
+                        "right_wrist_depth": None,
+                    },
+                },
+                "system": {"control_frequency": 50.0, "decimation": 4, "physics_dt": 0.005, "timestamp": 1.0},
+            }
+            for _ in range(num_frames)
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch.object(
+            _TWIST2_MOD, "write_rgb_video_mp4", return_value=num_frames
+        ):
+            organized = _TWIST2_MOD.organize_twist2_episode_data(
+                frames, timestamp_us=123, save_dir=tmp_dir, task_name="test_task"
+            )
+        self.assertEqual(str(organized["schema_version"].item()), "twist2_episode_v3_multicam")
+        for key in (
+            "vision_world_rgb_video_path",
+            "vision_world_rgb_video_fps",
+            "vision_world_rgb_video_num_frames",
+            "vision_world_frame_indices",
+            "vision_world_depth",
+        ):
+            self.assertIn(key, organized)
+        np.testing.assert_array_equal(organized["vision_world_frame_indices"], np.array([0, 1], dtype=np.int32))
 
 
 if __name__ == "__main__":
