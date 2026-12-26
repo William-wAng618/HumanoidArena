@@ -1953,6 +1953,19 @@ class SonicActionProvider(ActionProvider):
             self._replay_vla_action_raw = self._replay_passthrough.get_array("vla_action_raw")
             self._replay_vla_action_executed = self._replay_passthrough.get_array("vla_action_executed")
             self._replay_vla_action_executed_raw = self._replay_passthrough.get_array("vla_action_executed_raw")
+            if "episode_id" in replay_data:
+                try:
+                    self._episode_id = int(np.asarray(replay_data["episode_id"]).reshape(-1)[-1])
+                except (TypeError, ValueError, IndexError):
+                    pass
+            self._replay_reset_requested = _load_array(replay_data, "reset_requested")
+            self._replay_reset_completed = _load_array(replay_data, "reset_completed")
+            self._replay_save_triggered = _load_array(replay_data, "save_triggered")
+            self._replay_recording_command = _load_array(replay_data, "recording_command")
+            self._replay_marker_reset_requested = None
+            self._replay_marker_reset_completed = None
+            self._replay_marker_save_triggered = None
+            self._replay_marker_recording_command = None
             self._replay_current_frame_idx = None
             self._replay_object_states = load_replay_object_states(
                 replay_data,
@@ -2895,6 +2908,33 @@ class SonicActionProvider(ActionProvider):
         if self._replay_heading_increment is not None and frame_idx < len(self._replay_heading_increment):
             self._latest_heading_increment = float(np.asarray(self._replay_heading_increment[frame_idx]).reshape(-1)[-1])
 
+        replay_req = getattr(self, "_replay_reset_requested", None)
+        self._replay_marker_reset_requested = (
+            bool(np.asarray(replay_req[frame_idx]).reshape(-1)[-1])
+            if replay_req is not None and frame_idx < len(replay_req)
+            else None
+        )
+        replay_comp = getattr(self, "_replay_reset_completed", None)
+        self._replay_marker_reset_completed = (
+            bool(np.asarray(replay_comp[frame_idx]).reshape(-1)[-1])
+            if replay_comp is not None and frame_idx < len(replay_comp)
+            else None
+        )
+        replay_save = getattr(self, "_replay_save_triggered", None)
+        self._replay_marker_save_triggered = (
+            bool(np.asarray(replay_save[frame_idx]).reshape(-1)[-1])
+            if replay_save is not None and frame_idx < len(replay_save)
+            else None
+        )
+        replay_cmd = getattr(self, "_replay_recording_command", None)
+        if replay_cmd is not None and frame_idx < len(replay_cmd):
+            raw_cmd = np.asarray(replay_cmd[frame_idx]).item()
+            self._replay_marker_recording_command = (
+                raw_cmd.decode("utf-8") if isinstance(raw_cmd, (bytes, bytearray)) else str(raw_cmd)
+            )
+        else:
+            self._replay_marker_recording_command = None
+
         raw_frame_indices = getattr(self, "_replay_raw_frame_indices", None)
         if raw_frame_indices is not None and frame_idx < len(raw_frame_indices):
             self._raw_input_frame_index = int(np.asarray(raw_frame_indices[frame_idx]).reshape(-1)[-1])
@@ -3701,13 +3741,29 @@ class SonicActionProvider(ActionProvider):
                 "executed_source_timestamp_realtime": float(self._latest_executed_source_timestamp_realtime),
                 "executed_source_timestamp_monotonic": float(self._latest_executed_source_timestamp_monotonic),
                 "executed_source_control_step": int(self._latest_executed_source_control_step),
-                "recording_command": self._command_edge_this_frame,
-                "reset_requested": bool(
-                    self._waiting_for_reset_complete
-                    or self._command_edge_this_frame in {"save_and_reset", "discard_and_reset"}
+                "recording_command": (
+                    getattr(self, "_replay_marker_recording_command", None)
+                    if getattr(self, "_replay_marker_recording_command", None) is not None
+                    else self._command_edge_this_frame
                 ),
-                "reset_completed": bool(self._reset_complete_received),
-                "save_triggered": bool(self._command_edge_this_frame == "save"),
+                "reset_requested": (
+                    getattr(self, "_replay_marker_reset_requested", None)
+                    if getattr(self, "_replay_marker_reset_requested", None) is not None
+                    else bool(
+                        self._waiting_for_reset_complete
+                        or self._command_edge_this_frame in {"save_and_reset", "discard_and_reset"}
+                    )
+                ),
+                "reset_completed": (
+                    getattr(self, "_replay_marker_reset_completed", None)
+                    if getattr(self, "_replay_marker_reset_completed", None) is not None
+                    else bool(self._reset_complete_received)
+                ),
+                "save_triggered": (
+                    getattr(self, "_replay_marker_save_triggered", None)
+                    if getattr(self, "_replay_marker_save_triggered", None) is not None
+                    else bool(self._command_edge_this_frame == "save")
+                ),
             },
             "human_raw": {
                 "smplx_frame": self._latest_human_smplx_frame,

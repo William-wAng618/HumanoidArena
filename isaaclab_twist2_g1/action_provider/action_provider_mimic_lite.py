@@ -1168,6 +1168,19 @@ class MimicLiteActionProvider(ActionProvider):
                 if "human_recording_control_json" in replay_data
                 else None
             )
+            if "episode_id" in replay_data:
+                try:
+                    self._episode_id = int(np.asarray(replay_data["episode_id"]).reshape(-1)[-1])
+                except (TypeError, ValueError, IndexError):
+                    pass
+            self._replay_reset_requested = self._load_replay_array(replay_data, "reset_requested")
+            self._replay_reset_completed = self._load_replay_array(replay_data, "reset_completed")
+            self._replay_save_triggered = self._load_replay_array(replay_data, "save_triggered")
+            self._replay_recording_command = self._load_replay_array(replay_data, "recording_command")
+            self._replay_marker_reset_requested = None
+            self._replay_marker_reset_completed = None
+            self._replay_marker_save_triggered = None
+            self._replay_marker_recording_command = None
             self._latest_replay_frame_index = None
             self._replay_object_states = load_replay_object_states(
                 replay_data,
@@ -1287,6 +1300,32 @@ class MimicLiteActionProvider(ActionProvider):
             )
         else:
             self._latest_replay_frame_index = None
+        replay_req = getattr(self, "_replay_reset_requested", None)
+        self._replay_marker_reset_requested = (
+            bool(np.asarray(replay_req[frame_idx]).reshape(-1)[-1])
+            if replay_req is not None and frame_idx < len(replay_req)
+            else None
+        )
+        replay_comp = getattr(self, "_replay_reset_completed", None)
+        self._replay_marker_reset_completed = (
+            bool(np.asarray(replay_comp[frame_idx]).reshape(-1)[-1])
+            if replay_comp is not None and frame_idx < len(replay_comp)
+            else None
+        )
+        replay_save = getattr(self, "_replay_save_triggered", None)
+        self._replay_marker_save_triggered = (
+            bool(np.asarray(replay_save[frame_idx]).reshape(-1)[-1])
+            if replay_save is not None and frame_idx < len(replay_save)
+            else None
+        )
+        replay_cmd = getattr(self, "_replay_recording_command", None)
+        if replay_cmd is not None and frame_idx < len(replay_cmd):
+            raw_cmd = np.asarray(replay_cmd[frame_idx]).item()
+            self._replay_marker_recording_command = (
+                raw_cmd.decode("utf-8") if isinstance(raw_cmd, (bytes, bytearray)) else str(raw_cmd)
+            )
+        else:
+            self._replay_marker_recording_command = None
 
     def _run_replay_policy(self, frame_idx: int) -> dict[str, np.ndarray]:
         """Return a result dict matching MimicLitePolicyRuntime.step output."""
@@ -1648,13 +1687,29 @@ class MimicLiteActionProvider(ActionProvider):
                 "frame_index": frame_index_val,
                 "episode_step": int(self.recording_manager.frame_count),
                 "timestamp_wall": float(time.time()),
-                "recording_command": self._command_edge_this_frame,
-                "reset_requested": bool(
-                    self._waiting_for_reset_complete
-                    or self._command_edge_this_frame in {"save_and_reset", "discard_and_reset"}
+                "recording_command": (
+                    getattr(self, "_replay_marker_recording_command", None)
+                    if getattr(self, "_replay_marker_recording_command", None) is not None
+                    else self._command_edge_this_frame
                 ),
-                "reset_completed": bool(self._reset_complete_received),
-                "save_triggered": bool(self._command_edge_this_frame == "save"),
+                "reset_requested": (
+                    getattr(self, "_replay_marker_reset_requested", None)
+                    if getattr(self, "_replay_marker_reset_requested", None) is not None
+                    else bool(
+                        self._waiting_for_reset_complete
+                        or self._command_edge_this_frame in {"save_and_reset", "discard_and_reset"}
+                    )
+                ),
+                "reset_completed": (
+                    getattr(self, "_replay_marker_reset_completed", None)
+                    if getattr(self, "_replay_marker_reset_completed", None) is not None
+                    else bool(self._reset_complete_received)
+                ),
+                "save_triggered": (
+                    getattr(self, "_replay_marker_save_triggered", None)
+                    if getattr(self, "_replay_marker_save_triggered", None) is not None
+                    else bool(self._command_edge_this_frame == "save")
+                ),
             },
             "human_raw": {
                 "left_hand": raw_left_arr.copy(),
