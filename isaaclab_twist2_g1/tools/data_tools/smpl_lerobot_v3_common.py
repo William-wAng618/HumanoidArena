@@ -164,6 +164,99 @@ def build_features(image_shape: tuple[int, int, int], use_videos: bool) -> dict[
     }
 
 
+MIMIC_TO_SONIC_ALIASES = {
+    "human_body_pos": "human_raw_body_pos",
+    "human_body_quat_w": "human_raw_body_quat_w",
+    "human_joint_pos": "human_raw_joint_pos",
+}
+
+
+def decode_mimic_hand_binary(
+    data: np.lib.npyio.NpzFile,
+    num_frames: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Decode [left_grip_binary, right_grip_binary] for MimicLite recordings.
+
+    Uses ``vla_action_hand_binary_2`` when present; otherwise parses
+    ``human_raw_controller_data_json`` (null/empty payloads contribute 0/0).
+    Returns ``(left, right, valid_payload_frames)``.
+    """
+    if "vla_action_hand_binary_2" in data:
+        hand = np.asarray(data["vla_action_hand_binary_2"], dtype=np.float32)
+        if hand.shape == (num_frames, 2):
+            return hand[:, 0], hand[:, 1], num_frames
+
+    if "human_raw_controller_data_json" not in data:
+        raise KeyError("MimicLite recording has no vla_action_hand_binary_2 or human_raw_controller_data_json")
+
+    raw = np.asarray(data["human_raw_controller_data_json"])
+    if raw.shape[0] != num_frames:
+        raise ValueError(
+            f"human_raw_controller_data_json has length {raw.shape[0]}, expected {num_frames}"
+        )
+
+    left = np.zeros(num_frames, dtype=np.float32)
+    right = np.zeros(num_frames, dtype=np.float32)
+    valid = 0
+    for i, value in enumerate(raw):
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            value = value.item()
+        text = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+        if not text or text in ("null", "None"):
+            continue
+        try:
+            payload = json.loads(text)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        valid += 1
+        lc = payload.get("LeftController") or {}
+        rc = payload.get("RightController") or {}
+        left[i] = float(bool(lc.get("grip_binary", False)))
+        right[i] = float(bool(rc.get("grip_binary", False)))
+    return left, right, valid
+
+
+class MimicAsSonicView:
+    """Expose MimicLite ``human_raw_*`` reference fields under SONIC field names."""
+
+    def __init__(
+        self,
+        data,
+        left_hand: np.ndarray | None = None,
+        right_hand: np.ndarray | None = None,
+    ):
+        self._data = data
+        self._left = left_hand
+        self._right = right_hand
+
+    def __contains__(self, key: str) -> bool:
+        if key in MIMIC_TO_SONIC_ALIASES:
+            return MIMIC_TO_SONIC_ALIASES[key] in self._data
+        if key == "pico_left_grip_binary" and self._left is not None:
+            return True
+        if key == "pico_right_grip_binary" and self._right is not None:
+            return True
+        return key in self._data
+
+    def __getitem__(self, key: str):
+        if key in MIMIC_TO_SONIC_ALIASES:
+            alias = MIMIC_TO_SONIC_ALIASES[key]
+            if alias in self._data:
+                return self._data[alias]
+        if key == "pico_left_grip_binary" and self._left is not None:
+            return self._left
+        if key == "pico_right_grip_binary" and self._right is not None:
+            return self._right
+        return self._data[key]
+
+    def get(self, key: str, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+
 def write_v31_protocol_metadata(
     output_root: Path,
     *,
@@ -174,7 +267,7 @@ def write_v31_protocol_metadata(
     if not info_path.is_file():
         return
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    info["vla_protocol"] = {
+    protocol = {
         "schema": SCHEMA_VERSION,
         "version": "3.1",
         "action_dim": VLA_ACTION_DIM,
@@ -190,6 +283,11 @@ def write_v31_protocol_metadata(
         "twist2_reference_source": "mimic_integrated" if backend_source == "twist2" else None,
         "sonic_reference_source": "body_pos_body_quat" if backend_source == "sonic" else None,
     }
+    if backend_source == "mimic_lite":
+        protocol["mimic_lite_reference_source"] = (
+            "human_raw_body_pos_human_raw_body_quat_w_human_raw_joint_pos"
+        )
+    info["vla_protocol"] = protocol
     info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
 
 

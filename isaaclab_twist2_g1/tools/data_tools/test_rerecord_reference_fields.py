@@ -27,10 +27,7 @@ from action_provider.action_provider_sonic import (
     _organize_sonic_episode,
 )
 from common_env_objects import get_current_episode_object_seed_info
-try:
-    from mimic_lite2lerobot_refpose_v3_1 import MimicAsSonicView
-except ModuleNotFoundError:
-    MimicAsSonicView = None
+from smpl_lerobot_v3_common import MimicAsSonicView
 from sim_runtime.scene_setup import ReplayStateRestorer
 import smpl_lerobot_v3_common as v3_common
 

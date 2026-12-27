@@ -5,9 +5,8 @@ This document defines the LeRobot dataset format used for HumanoidArena VLA trai
 Implementation references:
 
 - `isaaclab_twist2_g1/tools/data_tools/smpl_lerobot_v3_common.py`
-- `isaaclab_twist2_g1/tools/data_tools/twist2lerobot_rotlocal_v3.py`
-- `isaaclab_twist2_g1/tools/data_tools/sonic2lerobot_rotlocal_v3.py`
-- `isaaclab_twist2_g1/tools/data_tools/mimic_lite2lerobot_64_40.py`
+- `isaaclab_twist2_g1/tools/data_tools/convert_to_lerobot.py`
+- `isaaclab_twist2_g1/tools/data_tools/lerobot_convert/`
 - `isaaclab_twist2_g1/action_provider/vla_robot_current_local_runtime_v3.py`
 
 ## Schema
@@ -203,7 +202,7 @@ This is interleaved left/right by joint family, not the Sim/IsaacGym per-limb or
 
 TWIST2 `.npz` files store joints in a different, per-limb order
 (`TWIST2_G1_JOINT_NAMES_29`: left leg 0-5, right leg 6-11, waist 12-14, left arm 15-21,
-right arm 22-28). `twist2lerobot_rotlocal_v3.py` converts with
+right arm 22-28). `convert_to_lerobot.py` converts with
 `reorder_twist2_to_canonical_29()` before writing, so the released dataset is in
 canonical order. SONIC npz files already store canonical order and need no remap.
 
