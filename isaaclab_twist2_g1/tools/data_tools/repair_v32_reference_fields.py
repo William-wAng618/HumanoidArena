@@ -38,8 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from mimic_lite2lerobot_refpose_v3_1 import MimicAsSonicView
-from smpl_lerobot_v3_common import build_sonic_rotlocal_v3_actions
+from smpl_lerobot_v3_common import MimicAsSonicView, build_sonic_rotlocal_v3_actions
 
 # Fields that hold the human reference pose for the refpose v3.1 action.
 # Each list is the complete set the source recording has for that backend
