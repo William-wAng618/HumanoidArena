@@ -45,11 +45,16 @@ from pico_server.sonic_tools.utils.teleop.zmq.zmq_planner_sender import pack_pos
 from action_provider.reset_control import get_input_ready_key
 
 try:
-    from pico_server.sonic_tools.isaac_utils.rotations import remove_smpl_base_rot, smpl_root_ytoz_up
+    from pico_server.sonic_tools.isaac_utils.rotations import (
+        remove_smpl_base_rot,
+        smpl_root_ytoz_up,
+        smpl_transl_ytoz_up,
+    )
 except ImportError:
     print("Warning: pico_server.sonic_tools.isaac_utils.rotations not available.")
     remove_smpl_base_rot = None
     smpl_root_ytoz_up = None
+    smpl_transl_ytoz_up = None
 
 try:
     import xrobotoolkit_sdk as xrt
@@ -426,6 +431,11 @@ def process_smpl_joints(body_pose, global_orient, transl):
     global_orient_mat = quaternion_to_rotation_matrix(global_orient_quat)
     global_orient_6d = global_orient_mat[..., :2].reshape(1, 6)
 
+    if smpl_root_ytoz_up is not None and smpl_transl_ytoz_up is not None:
+        adjusted_transl = smpl_transl_ytoz_up(transl)
+    else:
+        adjusted_transl = transl
+
     return {
         # Raw SMPL body pose parameters (axis-angle), shape (T, 69)
         # Contains 1 root (global) + 23 body joints, but downstream only first 63 dims are used.
@@ -453,10 +463,9 @@ def process_smpl_joints(body_pose, global_orient, transl):
         # representation for learning-based models.
         "global_orient_6d": global_orient_6d,
 
-        # Root translation vector, shape (T, 3)
-        # Currently passed through without modification.
-        # Represents global root position (not applied to joints in this function).
-        "adjusted_transl": transl,
+        # Root translation vector in Z-up frame, shape (T, 3)
+        # Transformed from Y-up to Z-up to match `global_orient_quat`.
+        "adjusted_transl": adjusted_transl,
     }
 
 
@@ -530,7 +539,9 @@ def compute_from_body_poses(parent_indices: list, device, body_poses_np: np.ndar
     global_orient = torch.from_numpy(pose_aa[0]).float().to(device).unsqueeze(0)
     transl = torch.from_numpy(positions[0]).float().to(device).unsqueeze(0)
 
-    return process_smpl_joints(body_pose, global_orient, transl)
+    out = process_smpl_joints(body_pose, global_orient, transl)
+    out["floor_z"] = float(np.min(positions[:, 1]))
+    return out
 
 
 # def compute_latest_frame(parent_indices: list, device) -> tuple[np.ndarray, np.ndarray]:

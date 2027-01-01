@@ -523,6 +523,15 @@ def build_sonic_rotlocal_v3_actions(
     if joint_targets.shape != (num_frames, 29):
         raise ValueError(f"Unexpected SONIC joint target shape: {joint_targets.shape}")
 
+    norms = np.linalg.norm(body_pos, axis=1)
+    nonzero_idx = np.flatnonzero(norms > 1e-6)
+    if nonzero_idx.size > 0 and int(nonzero_idx[0]) > 0:
+        fv = int(nonzero_idx[0])
+        body_pos = body_pos.copy()
+        body_quat = body_quat.copy()
+        body_pos[:fv] = body_pos[fv]
+        body_quat[:fv] = body_quat[fv]
+
     left_binary, right_binary = get_hand_binary_arrays(data, num_frames)
     source_heading_anchor_inv = quat_conjugate_wxyz(quat_heading_wxyz(body_quat[0]))
 
