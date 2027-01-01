@@ -723,6 +723,15 @@ def smpl_root_ytoz_up(root_quat_y_up) -> torch.Tensor:
 
 
 @torch.jit.script
+def smpl_transl_ytoz_up(transl_y_up: torch.Tensor) -> torch.Tensor:
+    """Convert SMPL root translation from Y-up to Z-up via +90 deg rotation about X-axis: (x, y, z) -> (x, -z, y)."""
+    return torch.stack(
+        [transl_y_up[..., 0], -transl_y_up[..., 2], transl_y_up[..., 1]],
+        dim=-1,
+    )
+
+
+@torch.jit.script
 def rotate_vectors_by_quaternion(quat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
     """
     Rotate `vec` by `quat`, elementwise.

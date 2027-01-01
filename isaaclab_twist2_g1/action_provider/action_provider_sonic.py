@@ -430,10 +430,15 @@ except ImportError as e:
     print(f"[SonicActionProvider] WARNING: local sonic_tools trl utils import failed: {e}")
 
 try:
-    from pico_server.sonic_tools.isaac_utils.rotations import remove_smpl_base_rot, smpl_root_ytoz_up
+    from pico_server.sonic_tools.isaac_utils.rotations import (
+        remove_smpl_base_rot,
+        smpl_root_ytoz_up,
+        smpl_transl_ytoz_up,
+    )
 except ImportError:
     remove_smpl_base_rot = None
     smpl_root_ytoz_up = None
+    smpl_transl_ytoz_up = None
 
 
 _PICO_PARENT_INDICES = [
@@ -481,10 +486,17 @@ def _process_smpl_joints(
         global_orient_quat = angle_axis_to_quaternion(global_orient)
         global_orient_quat = smpl_root_ytoz_up(global_orient_quat)
         global_orient_new = quaternion_to_angle_axis(global_orient_quat)
+        if smpl_transl_ytoz_up is not None:
+            adjusted_transl = smpl_transl_ytoz_up(transl)
+        else:
+            adjusted_transl = torch.stack(
+                [transl[..., 0], -transl[..., 2], transl[..., 1]], dim=-1
+            )
     else:
         # Keep the same semantics when optional transform isn't available.
         global_orient_quat = angle_axis_to_quaternion(global_orient)
         global_orient_new = quaternion_to_angle_axis(global_orient_quat)
+        adjusted_transl = transl
 
     joints = compute_human_joints(
         body_pose=body_pose[..., :63],
@@ -510,7 +522,7 @@ def _process_smpl_joints(
         # Root orientation quaternion ([w, x, y, z] expected by action_provider_sonic).
         "global_orient_quat": global_orient_quat,
         "global_orient_6d": global_orient_6d,
-        "adjusted_transl": transl,
+        "adjusted_transl": adjusted_transl,
     }
 
 
@@ -547,7 +559,9 @@ def _compute_from_body_poses(
     global_orient = torch.from_numpy(pose_aa[0]).float().to(device).unsqueeze(0)  # (1,3)
     transl = torch.from_numpy(positions[0]).float().to(device).unsqueeze(0)  # (1,3)
 
-    return _process_smpl_joints(body_pose, global_orient, transl)
+    out = _process_smpl_joints(body_pose, global_orient, transl)
+    out["floor_z"] = float(np.min(positions[:, 1]))
+    return out
 
 
 def _process_3pt_pose(smpl_pose_np: np.ndarray) -> np.ndarray:
@@ -753,6 +767,7 @@ def _pico_single_frame_from_body_poses(
         # VR 3-point pose data (aligned with pico_manager_thread_server.py output)
         "vr_position": vr_3pt_pose[:, :3].flatten().astype(np.float32),  # (9,) - 3 points × 3D position
         "vr_orientation": vr_3pt_pose[:, 3:].flatten().astype(np.float32),  # (12,) - 3 points × 4D quat (wxyz)
+        "floor_z": np.array([float(latest_data["floor_z"])], dtype=np.float32),
     }
 
     if left_hand is not None:
@@ -1313,6 +1328,22 @@ def _organize_sonic_episode(
         seed=meta.get("episode_object_seed"),
         seed_source=meta.get("episode_object_seed_source"),
     )
+
+    hp_arr = organized.get("human_body_pos")
+    if isinstance(hp_arr, np.ndarray) and hp_arr.ndim == 2 and hp_arr.shape[1] == 3 and len(hp_arr) > 0:
+        nz = np.flatnonzero(np.linalg.norm(hp_arr, axis=1) > 1e-6)
+        if nz.size > 0 and int(nz[0]) > 0:
+            fv = int(nz[0])
+            for key in (
+                "human_body_pos",
+                "human_raw_body_pos",
+                "human_body_quat_w",
+                "human_raw_body_quat_w",
+                "human_body_quat_w_aligned",
+            ):
+                arr = organized.get(key)
+                if isinstance(arr, np.ndarray) and len(arr) > fv:
+                    arr[:fv] = arr[fv]
 
     control_dt = float(meta.get("control_dt", 0.0) or 0.0)
     video_fps = float(1.0 / control_dt) if control_dt > 1e-6 else 30.0
@@ -2619,6 +2650,7 @@ class SonicActionProvider(ActionProvider):
         self._frame_count = 0
         self._smpl_history_fill = 0
         self._anchor_heading_initialized = False
+        self._pico_floor_z: float | None = None
         self._anchor_use_heading_align = False
         self._anchor_init_base_quat_wxyz = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         self._anchor_init_ref_quat_wxyz = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -3250,6 +3282,7 @@ class SonicActionProvider(ActionProvider):
         self._smpl_history_fill = 0
         self._latent = None
         self._anchor_heading_initialized = False
+        self._pico_floor_z = None
         self._anchor_use_heading_align = False
         self._anchor_init_base_quat_wxyz[:] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         self._anchor_init_ref_quat_wxyz[:] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -4553,8 +4586,13 @@ class SonicActionProvider(ActionProvider):
 
         if "adjusted_transl" in data:
             adjusted_transl = data["adjusted_transl"].astype(np.float32)
-            latest_transl = adjusted_transl[-1] if adjusted_transl.ndim > 1 else adjusted_transl
+            latest_transl = (adjusted_transl[-1] if adjusted_transl.ndim > 1 else adjusted_transl).copy()
             if latest_transl.shape[0] >= 3:
+                if source == "redis":
+                    if "floor_z" in data and self._pico_floor_z is None:
+                        self._pico_floor_z = float(np.asarray(data["floor_z"]).reshape(-1)[-1])
+                    if self._pico_floor_z is not None:
+                        latest_transl[2] = float(latest_transl[2]) - float(self._pico_floor_z)
                 root_z_value = float(latest_transl[2])
                 root_z_source = "adjusted_transl"
 
